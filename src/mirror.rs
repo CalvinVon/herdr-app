@@ -243,7 +243,7 @@ mod tests {
     #[test]
     fn remote_roundtrip_qualifies_only_identity_not_mod_props() {
         let mut m = model();
-        m.split_with("p", Axis::Row, Node::block("mod", Content::Mod { name: "test".into(), props: serde_json::json!({"terminal":"t1"}) }));
+        m.split_with("p", Axis::Row, Node::block("mod", Content::Mod { name: "test".into(), props: serde_json::json!({"terminal":"t1"}) }), true);
         let doc = Document::capture(&m, None);
         doc.replace(&mut m, Some("mac"));
         assert_eq!(m.address_of("mac/p").as_deref(), Some("mac/t1"));
@@ -254,7 +254,7 @@ mod tests {
     #[test]
     fn replacement_preserves_valid_view_and_falls_back_when_deleted() {
         let mut m = model();
-        m.split("p", Axis::Row, "p2", "t2");
+        m.split("p", Axis::Row, "p2", "t2", true);
         let doc = Document::capture(&m, None);
         m.focus_pane("p");
         doc.replace(&mut m, None);

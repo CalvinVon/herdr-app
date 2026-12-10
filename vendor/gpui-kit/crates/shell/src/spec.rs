@@ -205,6 +205,7 @@ pub(crate) struct TextViewSpec {
     pub(crate) id: SharedString,
     pub(crate) text: SharedString,
     pub(crate) format: TextViewFormat,
+    pub(crate) state: Option<gpui::Entity<gpui_base::text::TextViewState>>,
     pub(crate) policy: Rc<crate::policy::Policy>,
 }
 
@@ -224,6 +225,7 @@ impl PartialEq for TextViewSpec {
         self.id == other.id
             && self.text == other.text
             && self.format == other.format
+            && self.state == other.state
             && Rc::ptr_eq(&self.policy, &other.policy)
     }
 }
@@ -487,14 +489,16 @@ impl RegisteredComponentSpec {
 pub struct ChildViewSpec {
     handle: crate::entities::EntityHandle,
     view: gpui::Entity<crate::view::ScriptView>,
+    pub(crate) cached: bool,
 }
 
 impl ChildViewSpec {
     pub(crate) fn new(
         handle: crate::entities::EntityHandle,
         view: gpui::Entity<crate::view::ScriptView>,
+        cached: bool,
     ) -> Self {
-        Self { handle, view }
+        Self { handle, view, cached }
     }
 
     pub(crate) fn handle(&self) -> crate::entities::EntityHandle {
@@ -517,7 +521,7 @@ impl std::fmt::Debug for ChildViewSpec {
 
 impl PartialEq for ChildViewSpec {
     fn eq(&self, other: &Self) -> bool {
-        self.handle == other.handle
+        self.handle == other.handle && self.cached == other.cached
     }
 }
 

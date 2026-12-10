@@ -18,8 +18,8 @@ name = "gpui-shell"
 path = "src/bin/gpui-shell.rs"
 
 [features]
-# HERDR: retained, description-only checks for embedded applications.
-render-test-support = []
+# HERDR: retained description and native cache checks for embedded applications.
+render-test-support = ["gpui/test-support", "gpui-fast?/test-support"]
 gpui-fast = ["dep:gpui-fast", "dep:gpui-fast-platform", "gpui-base/gpui-fast", "gpui-fps/gpui-fast"]
 default = ["quickjs"]
 # The scripting engine. See `src/engine/mod.rs` for the surface an engine has

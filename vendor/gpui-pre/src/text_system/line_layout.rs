@@ -493,6 +493,19 @@ pub(crate) struct LineLayoutIndex {
     wrapped_lines_by_hash_index: usize,
 }
 
+impl LineLayoutIndex {
+    pub(crate) fn rebase(&mut self, old: &Self, new: &Self) {
+        // A changed font generation invalidates the old layout range in reuse_layouts.
+        if self.font_generation != old.font_generation || old.font_generation != new.font_generation {
+            return;
+        }
+        self.lines_index = new.lines_index + (self.lines_index - old.lines_index);
+        self.wrapped_lines_index = new.wrapped_lines_index + (self.wrapped_lines_index - old.wrapped_lines_index);
+        self.lines_by_hash_index = new.lines_by_hash_index + (self.lines_by_hash_index - old.lines_by_hash_index);
+        self.wrapped_lines_by_hash_index = new.wrapped_lines_by_hash_index + (self.wrapped_lines_by_hash_index - old.wrapped_lines_by_hash_index);
+    }
+}
+
 impl LineLayoutCache {
     pub fn new(
         platform_text_system: Arc<dyn PlatformTextSystem>,

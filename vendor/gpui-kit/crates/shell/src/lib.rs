@@ -58,6 +58,9 @@ pub extern crate gpui_fast as gpui;
 extern crate gpui_fast_platform as gpui_platform;
 
 pub(crate) mod a11y;
+#[cfg(all(feature = "render-test-support", feature = "quickjs"))]
+#[doc(hidden)]
+pub use engine::quickjs::cache_test_support;
 pub mod action;
 pub(crate) mod assets;
 pub(crate) mod capability;

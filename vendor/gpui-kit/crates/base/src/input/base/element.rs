@@ -3087,6 +3087,7 @@ impl<M: InputModeKind> Element for TextElement<M> {
         // gpui's `paint` only draws glyphs, underlines, and strikethroughs, so decoration
         // backgrounds need their own pass. It runs ahead of the indent guides, selections,
         // and text so a highlighted range sits under them instead of covering them.
+        let revealed_line = self.state.read(cx).extras.revealed_line();
         let mut offset_y = invisible_top_padding;
         for (line, &buffer_line) in prepaint
             .last_layout
@@ -3098,6 +3099,15 @@ impl<M: InputModeKind> Element for TextElement<M> {
                 origin.x + prepaint.last_layout.line_number_width + scroll_offset,
                 origin.y + offset_y,
             );
+            if revealed_line == Some(buffer_line) {
+                window.paint_quad(fill(
+                    Bounds::new(
+                        point(input_bounds.left(), origin.y + offset_y),
+                        size(input_bounds.size.width, line.size(line_height).height),
+                    ),
+                    editor_style.selection.opacity(0.45),
+                ));
+            }
 
             line.paint_background(
                 p,
@@ -3315,6 +3325,8 @@ impl<M: InputModeKind> Element for TextElement<M> {
             state.scroll_size = prepaint.scroll_size;
             state.update_scroll_offset(Some(prepaint.cursor_scroll_offset), cx);
             state.deferred_scroll_offset = None;
+            state.reveal_pending_search_match(window, cx);
+            M::reveal_pending_line(state, window, cx);
 
             // Layout consumers need changed geometry, not another notification
             // for every paint of an unchanged input.
@@ -3643,6 +3655,121 @@ mod tests {
             DecorationHarness(state)
         });
         (editor.unwrap(), window)
+    }
+
+    #[gpui::test]
+    fn reveal_line_handles_empty_duplicate_unicode_and_folded_rows(cx: &mut TestAppContext) {
+        use crate::input::InputExtras as _;
+
+        let text = format!("{}\n\nsame\nsame\n中😀é\r\n", "top\n".repeat(80));
+        let (editor, window) = decoration_editor(cx, &text, false);
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.update(|window, cx| {
+            let other_focus = cx.focus_handle();
+            other_focus.focus(window);
+            editor.update(cx, |state, cx| {
+                state.set_selected_range(0..3, cx);
+                state.search("same".into(), 1, cx);
+                state.apply_highlighter_fold_candidates(vec![FoldRange::new(0, 85)], cx);
+                state.display_map.set_folded(0, true);
+                state.reveal_line(85, 2, cx);
+                assert!(state.display_map.folded_ranges().is_empty());
+                assert_eq!(state.extras.line_reveal.as_ref().unwrap().offset,
+                    state.text.line_start_offset(84) + "中".len());
+                state.reveal_line(85, usize::MAX, cx);
+                assert_eq!(state.extras.line_reveal.as_ref().unwrap().offset,
+                    state.text.line_end_offset(84) - 1, "clamp before CRLF");
+            });
+            for _ in 0..4 { window.draw(cx).clear(cx); }
+            let state = editor.read(cx);
+            assert!(state.visible_row_range().unwrap().contains(&84));
+            assert_eq!(state.extras.revealed_line(), Some(84));
+            assert_eq!(state.selected_value().as_ref(), "top");
+            assert_eq!(state.search_session().query, "same");
+            assert_eq!(state.search_session().matcher.current_match_index(), 1);
+            assert_eq!(state.value().as_ref(), text.as_str());
+            assert!(other_focus.is_focused(window));
+
+            for (line, row) in [(82, 81), (83, 82), (84, 83), (usize::MAX, 85)] {
+                editor.update(cx, |state, cx| {
+                    state.reveal_line(line, usize::MAX, cx);
+                    assert_eq!(state.extras.line_reveal.as_ref().unwrap().offset,
+                        state.text.line_end_offset(row));
+                });
+                for _ in 0..4 { window.draw(cx).clear(cx); }
+                let state = editor.read(cx);
+                assert!(state.visible_row_range().unwrap().contains(&row));
+                assert_eq!(state.extras.revealed_line(), Some(row));
+            }
+
+            editor.update(cx, |state, cx| {
+                state.set_value("", window, cx);
+                state.reveal_line(usize::MAX, usize::MAX, cx);
+                assert_eq!(state.extras.line_reveal.as_ref().unwrap().offset, 0);
+            });
+            for _ in 0..4 { window.draw(cx).clear(cx); }
+            let state = editor.read(cx);
+            assert_eq!(state.extras.revealed_line(), Some(0));
+            assert!(state.last_layout.as_ref().unwrap().visible_buffer_lines.contains(&0));
+        });
+    }
+
+    #[gpui::test]
+    fn reveal_line_repeated_requests_refresh_cleanup(cx: &mut TestAppContext) {
+        use crate::input::InputExtras as _;
+        use std::time::Duration;
+
+        let (editor, _) = decoration_editor(cx, "same\nsame\n", false);
+        editor.update(cx, |state, cx| state.reveal_line(1, 1, cx));
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(800));
+        cx.run_until_parked();
+        editor.update(cx, |state, cx| state.reveal_line(2, 1, cx));
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(500));
+        cx.run_until_parked();
+        assert_eq!(editor.read_with(cx, |state, _| state.extras.revealed_line()), Some(1));
+        editor.update(cx, |state, cx| state.reveal_line(2, 1, cx));
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(1199));
+        cx.run_until_parked();
+        assert_eq!(editor.read_with(cx, |state, _| state.extras.revealed_line()), Some(1));
+        cx.executor().advance_clock(Duration::from_millis(1));
+        cx.run_until_parked();
+        assert_eq!(editor.read_with(cx, |state, _| state.extras.revealed_line()), None);
+    }
+
+    #[gpui::test]
+    fn reveal_line_scrolls_the_requested_unicode_column_with_and_without_wrapping(
+        cx: &mut TestAppContext,
+    ) {
+        for wrap in [false, true] {
+            let text = format!("{}{}\nlast", "same\n".repeat(40), "中😀é".repeat(60));
+            let (editor, window) = decoration_editor(cx, &text, wrap);
+            let mut visual = VisualTestContext::from_window(window.into(), cx);
+            visual.update(|window, cx| {
+                editor.update(cx, |state, cx| state.reveal_line(41, 170, cx));
+                for _ in 0..4 { window.draw(cx).clear(cx); }
+                let state = editor.read(cx);
+                let layout = state.last_layout.as_ref().unwrap();
+                assert!(state.visible_row_range().unwrap().contains(&40));
+                let offset = state.extras.line_reveal.as_ref().unwrap().offset;
+                assert_eq!(offset, state.text.line_start_offset(40)
+                    + state.text.slice_line(40).char_to_byte_idx(169));
+                let point = state.text.offset_to_point(offset);
+                let display = state.display_map.buffer_pos_to_display_pos(
+                    crate::input::BufferPoint::new(point.row, point.column),
+                );
+                let y = layout.line_height * display.row + state.scroll_handle.offset().y;
+                assert!(y >= px(0.) && y + layout.line_height <= state.input_bounds.size.height);
+                let index = layout.visible_buffer_lines.iter().position(|&row| row == 40).unwrap();
+                let position = layout.lines[index].position_for_index(
+                    offset - layout.visible_line_byte_offsets[index], layout, false,
+                ).unwrap();
+                let x = position.x + state.scroll_handle.offset().x;
+                assert!(x >= px(0.) && x <= state.input_bounds.size.width - layout.line_number_width);
+            });
+        }
     }
 
     #[gpui::test]

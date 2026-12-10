@@ -1,5 +1,5 @@
 use crate::input::InputModeKind;
-use aho_corasick::AhoCorasick;
+use regex::{Regex, RegexBuilder};
 use gpui::{Context, Window};
 use ropey::Rope;
 use std::{ops::Range, rc::Rc};
@@ -12,10 +12,20 @@ use super::{
 #[derive(Debug, Clone)]
 pub struct SearchMatcher {
     text: Rope,
-    pub query: Option<AhoCorasick>,
+    pub query: Option<Regex>,
     matched_ranges: Rc<Vec<Range<usize>>>,
     current_match_ix: usize,
     replacing: bool,
+}
+
+/// Result of a literal search driven by an external search field.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct SearchResult {
+    pub query: String,
+    pub count: usize,
+    /// Zero-based occurrence, or -1 when there is no match.
+    pub index: i64,
+    pub pending: bool,
 }
 
 /// One search over an input: the query, how the built-in panel shows it, and
@@ -36,6 +46,8 @@ pub struct SearchSession {
     /// A search is in progress and its matches are highlighted: the panel is
     /// open, or a query was set without it and not closed since.
     active: bool,
+    // Two layouts reveal the row first, then its horizontal position once shaped.
+    pending_reveal: u8,
 }
 
 impl Default for SearchSession {
@@ -49,6 +61,7 @@ impl Default for SearchSession {
             replacement: String::new(),
             anchor_offset: None,
             matcher: SearchMatcher::new(),
+            pending_reveal: 0,
         }
     }
 }
@@ -70,6 +83,7 @@ impl SearchSession {
     pub(crate) fn close(&mut self) {
         self.open = false;
         self.active = false;
+        self.pending_reveal = 0;
     }
 
     /// Whether a search is in progress: the built-in panel is open, or a
@@ -88,6 +102,74 @@ impl SearchSession {
         self.query = query;
         self.case_insensitive = case_insensitive;
         self.matcher.update_query(&self.query, case_insensitive);
+    }
+}
+
+pub(crate) struct LineReveal {
+    pub(super) row: usize,
+    pub(super) offset: usize,
+    pending_layouts: u8,
+    revision: u64,
+    _task: gpui::Task<()>,
+}
+
+impl InputBaseState<crate::input::EditorMode> {
+    /// Reveal a 1-based line and Unicode-scalar column, clamped to the document.
+    /// Columns include the insertion position after the last character, excluding CRLF.
+    /// Unfolds the target and flashes its entire line for 1200 ms without changing
+    /// focus, selection, text, undo history, or the current search.
+    ///
+    /// Panics if either coordinate is zero. Call from init/events, not render.
+    pub fn reveal_line(&mut self, line: usize, column: usize, cx: &mut Context<Self>) {
+        assert!(line > 0 && column > 0, "reveal_line coordinates must be positive");
+        let row = (line - 1).min(self.text.lines_len().saturating_sub(1));
+        let text = self.text.slice_line(row);
+        let chars = text.len_chars() - usize::from(
+            text.len() > 0 && text.is_char_boundary(text.len() - 1)
+                && text.char(text.len() - 1) == '\r',
+        );
+        let offset = self.text.line_start_offset(row)
+            + text.char_to_byte_idx((column - 1).min(chars));
+        while let Some(start) = self.display_map.folded_ranges().iter()
+            .find(|fold| row > fold.start_line && row < fold.end_line)
+            .map(|fold| fold.start_line)
+        {
+            self.display_map.set_folded(start, false);
+        }
+        // A previous search may still have a presentation-only scroll queued.
+        self.search_session.pending_reveal = 0;
+        self.deferred_scroll_offset = None;
+        self.extras.line_reveal_revision = self.extras.line_reveal_revision.wrapping_add(1);
+        let revision = self.extras.line_reveal_revision;
+        let task = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(std::time::Duration::from_millis(1200)).await;
+            let _ = this.update(cx, |state, cx| {
+                if state.extras.line_reveal.as_ref().is_some_and(|reveal| reveal.revision == revision) {
+                    state.extras.line_reveal = None;
+                    cx.notify();
+                }
+            });
+        });
+        self.extras.line_reveal = Some(LineReveal {
+            row,
+            offset,
+            pending_layouts: 2,
+            revision,
+            _task: task,
+        });
+        cx.notify();
+    }
+
+    pub(super) fn reveal_pending_line(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(reveal) = self.extras.line_reveal.as_mut() else { return };
+        if reveal.pending_layouts == 0 {
+            return;
+        }
+        // First reveal the row; its shaped layout then resolves horizontal scrolling.
+        reveal.pending_layouts -= 1;
+        let offset = reveal.offset;
+        window.request_animation_frame();
+        self.scroll_to_with_padding(offset, None, ScrollPadding::SurroundingLines, cx);
     }
 }
 
@@ -181,9 +263,68 @@ impl<M: InputModeKind> InputBaseState<M> {
         cx.notify();
     }
 
+    /// Highlight and reveal an occurrence without changing focus or selection.
+    /// Repeating the current request leaves the viewport alone.
+    pub fn search(&mut self, query: String, index: i64, cx: &mut Context<Self>) -> SearchResult {
+        let changed = self.search_session.query != query
+            || !self.search_session.case_insensitive
+            || self.search_session.is_active() != !query.is_empty();
+        if query.is_empty() {
+            if changed {
+                self.search_session.update_query(query, true);
+                self.close_search(cx);
+            }
+        } else {
+            self.search_session.activate();
+            self.search_session.update_query(query, true);
+            self.sync_search_matcher();
+            let previous = self.search_session.matcher.current();
+            let range = self.search_session.matcher.select(index);
+            if changed || previous != self.search_session.matcher.current() {
+                if self.search_session.pending_reveal > 0 {
+                    self.deferred_scroll_offset = None;
+                }
+                self.search_session.pending_reveal = 0;
+                if let Some(range) = range {
+                    let row = self.text.offset_to_point(range.start).row;
+                    while let Some(start) = self.display_map.folded_ranges().iter()
+                        .find(|fold| row > fold.start_line && row < fold.end_line)
+                        .map(|fold| fold.start_line)
+                    {
+                        self.display_map.set_folded(start, false);
+                    }
+                    self.search_session.pending_reveal = 2;
+                }
+                cx.notify();
+            }
+        }
+        SearchResult {
+            query: self.search_session.query.clone(),
+            count: self.search_session.matcher.len(),
+            index: self.search_session.matcher.current().map_or(-1, |ix| ix as i64),
+            pending: false,
+        }
+    }
+
+    pub(super) fn reveal_pending_search_match(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.search_session.pending_reveal == 0 {
+            return;
+        }
+        // Paint-time notify does not schedule a frame to consume the deferred scroll.
+        window.request_animation_frame();
+        self.search_session.pending_reveal -= 1;
+        let matcher = &self.search_session.matcher;
+        if let Some(range) = matcher.matched_ranges().get(matcher.current_match_index()) {
+            self.scroll_to_with_padding(range.start, None, ScrollPadding::SurroundingLines, cx);
+        }
+    }
+
     /// End the search: hide the built-in panel and the match highlights. The
     /// query is kept so the next [`InputBaseState::open_search`] resumes it.
     pub fn close_search(&mut self, cx: &mut Context<Self>) {
+        if self.search_session.pending_reveal > 0 {
+            self.deferred_scroll_offset = None;
+        }
         self.search_session.close();
         cx.notify();
     }
@@ -334,10 +475,11 @@ impl SearchMatcher {
 
     pub fn update_query(&mut self, query: &str, case_insensitive: bool) {
         self.query = (!query.is_empty()).then(|| {
-            AhoCorasick::builder()
-                .ascii_case_insensitive(case_insensitive)
-                .build([query])
-                .expect("failed to build input search query")
+            RegexBuilder::new(&regex::escape(query))
+                .case_insensitive(case_insensitive)
+                .size_limit(usize::MAX)
+                .build()
+                .expect("escaped literal search query")
         });
         self.update_matches();
     }
@@ -348,6 +490,15 @@ impl SearchMatcher {
 
     pub fn current_match_index(&self) -> usize {
         self.current_match_ix
+    }
+
+    /// Select an occurrence, wrapping negative and out-of-range indices.
+    pub fn select(&mut self, index: i64) -> Option<Range<usize>> {
+        if self.is_empty() {
+            return None;
+        }
+        self.current_match_ix = index.rem_euclid(self.len() as i64) as usize;
+        self.matched_ranges.get(self.current_match_ix).cloned()
     }
 
     /// The index of the current match into [`SearchMatcher::matched_ranges`],
@@ -410,15 +561,19 @@ impl SearchMatcher {
     }
 
     fn update_matches(&mut self) {
-        let mut ranges = Vec::new();
-        if let Some(query) = &self.query {
+        if self.query.is_some() {
             let text = self.text.to_string();
-            ranges.extend(
-                query
-                    .stream_find_iter(text.as_bytes())
-                    .map(|result| result.expect("input search match").range()),
-            );
+            self.update_matches_in(&text);
+        } else {
+            self.update_matches_in("");
         }
+    }
+
+    /// Scan already-rendered text without copying it into an editor rope.
+    pub fn update_matches_in(&mut self, text: &str) {
+        let ranges = self.query.as_ref().map_or_else(Vec::new, |query| {
+            query.find_iter(text).map(|matched| matched.range()).collect()
+        });
         self.matched_ranges = Rc::new(ranges);
         if !self.replacing || self.is_empty() {
             self.current_match_ix = 0;
@@ -553,5 +708,20 @@ mod tests {
         assert_eq!(matcher.len(), 2);
         assert_eq!(matcher.current_match_index(), 1);
         assert_eq!(matcher.label(), "2/2");
+    }
+
+    #[test]
+    fn native_search_literal_unicode_keeps_byte_ranges_and_wraps() {
+        let mut matcher = SearchMatcher::new();
+        matcher.update(&Rope::from("😀 Écho 中文 éCHO e.chO"));
+        matcher.update_query("écho", true);
+        assert_eq!(&*matcher.matched_ranges(), &[5..10, 18..23]);
+        assert_eq!(matcher.select(-1), Some(18..23));
+        assert_eq!(matcher.select(2), Some(5..10));
+        matcher.update_query("e.chO", true);
+        assert_eq!(&*matcher.matched_ranges(), &[24..29]);
+        matcher.update_query("", true);
+        assert!(matcher.is_empty());
+        assert_eq!(matcher.select(0), None);
     }
 }

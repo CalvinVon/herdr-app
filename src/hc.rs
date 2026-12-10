@@ -543,6 +543,21 @@ mod tests {
     }
 
     #[test]
+    fn team_close_created_replacement_detaches_live_members_without_losing_them() {
+        let mut lines = EventLines::new(&json!({"seq":1,"terminals":[
+            {"address":"remote/t2","state":"live","parent":"remote/t1","die_with_parent":true}
+        ]}));
+        let event = json!({"method":"event","params":{"seq":2,"type":"created","terminal":"remote/t2",
+            "data":{"address":"remote/t2","state":"live","parent":null,"die_with_parent":false}}});
+        assert!(lines.push(format!("{event}\n").as_bytes()).terminals);
+        let live = lines.live();
+        let members = live["terminals"].as_array().unwrap();
+        assert_eq!(members.iter().map(|m| m["address"].as_str().unwrap()).collect::<Vec<_>>(), ["remote/t2"]);
+        assert!(members[0]["parent"].is_null());
+        assert_eq!(members[0]["die_with_parent"], false);
+    }
+
+    #[test]
     fn a_seen_write_stays_known_under_a_later_lower_one() {
         let labels = |seq: u64, seen: &str| {
             format!("{}\n", json!({"method": "event", "params": {"seq": seq, "type": "labels", "terminal": "t1", "data": {"labels": {"herdr.seen": seen}}}}))

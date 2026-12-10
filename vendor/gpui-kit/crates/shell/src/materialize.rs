@@ -1043,6 +1043,28 @@ fn materialize_component(
         Component::Registered(_) => {
             unreachable!("registered components dispatch before the built-in component match")
         }
+        Component::ChildView(child) if child.cached => {
+            if !matches!(refinement.size.width, Some(gpui::Length::Definite(_)))
+                || !matches!(refinement.size.height, Some(gpui::Length::Definite(_)))
+            {
+                let message = "Entity.cached() requires explicit non-auto width and height";
+                tracing::error!("{message}");
+                FACTORY_MATERIALIZE_ERRORS.with(|frames| {
+                    if let Some(held) = frames.borrow_mut().last_mut()
+                        && held.is_none()
+                    {
+                        *held = Some(anyhow::anyhow!(message));
+                    }
+                });
+                return div().child(message).into_any_element();
+            }
+            let cached = child.view().clone()
+                .cached(StyleRefinement::default().size_full())
+                .into_any_element();
+            let mut contents = smallvec::smallvec![cached];
+            contents.extend(children);
+            flex_element(runtime, div(), id, refinement, behavior, states, contents, window, cx)
+        }
         Component::ChildView(child) => child.view().clone().into_any_element(),
         Component::Div => flex_element(
             runtime,
@@ -1101,9 +1123,13 @@ fn materialize_component(
             )
         }
         Component::TextView(spec) => {
-            let mut view = match spec.format {
-                crate::spec::TextViewFormat::Html => TextView::html(spec.id, spec.text),
-                crate::spec::TextViewFormat::Markdown => TextView::markdown(spec.id, spec.text),
+            let mut view = if let Some(state) = spec.state {
+                TextView::new(&state)
+            } else {
+                match spec.format {
+                    crate::spec::TextViewFormat::Html => TextView::html(spec.id, spec.text),
+                    crate::spec::TextViewFormat::Markdown => TextView::markdown(spec.id, spec.text),
+                }
             }
             .style(TextViewStyle::from_theme(&Theme::global(cx)));
             if let Some(selectable) = behavior.selectable {

@@ -25,16 +25,24 @@ only after a successful check; on failure, check the connection and retry.
 
 ## Show something when asked
 
-New spaces and tabs are shown immediately: only create them when asked.
-Pick an explicit, useful name for every new space and tab; don't rely on
-default names. Use IDs from `ls` rather than guessing or acting on the wrong
-focused pane.
+Creating spaces, tabs and panes from the CLI preserves the person's selected
+space, tab, pane and zoom by default (`focus: false`). Keys, clicks and mod
+commands default to `focus: true`. Only request `--focus true`, `pane.focus`
+or `agent.focus` when the person explicitly asks to switch there.
+Pick an explicit, useful name for every new space and tab. Use IDs from `ls`.
+
+The CLI sends `$HC_TERMINAL_ID` as the request's `caller`. Omitted creation
+targets use that terminal's actual pane (or the nearest parent with a pane),
+even while the person views another space or tab. `tab.new` uses the caller's
+space; `pane.split` and `terminal.open`/`terminal.keep` use the caller's pane.
+Explicit `space`/`pane` wins. Without a resolvable caller, supply an explicit
+target: creation never falls back to the person's current focus.
 
 ```sh
-herdr-app do space.new --name api --folder /path/to/api
-herdr-app do tab.new --name "fix login" --argv '["claude"]' --task "Look at the login bug"
-herdr-app do pane.split --direction right --pane p12
-herdr-app do agent.focus --terminal t7
+herdr-app do space.new --name api --folder /path/to/api --focus false
+herdr-app do tab.new --space sp1 --name "fix login" --argv '["claude"]' --task "Look at the login bug" --focus false
+herdr-app do pane.split --direction right --pane p12 --focus false
+herdr-app do terminal.keep --terminal t7 --pane p12 --place right --focus false
 ```
 
 For a remote space:
@@ -49,9 +57,17 @@ without `--machine` still use this computer; `--machine ''` explicitly chooses i
 The agent menu checks and starts agents in the remote Unix user's
 login/interactive shell (sh, bash, zsh, dash, ksh or fish), including its
 configured PATH. Other shells keep the sh launcher.
-`terminal.open --folder /path --place down` starts the split in that folder,
-including when `--argv` supplies a program. Without `--folder`, it follows the
-focused terminal's folder.
+`terminal.open --pane p12 --folder /path --place down --focus false` starts
+beside that pane, including when `--argv` supplies a program. Without `--folder`,
+it follows that pane's folder. `place: "tab"` creates in that pane's space.
+`terminal.keep` accepts the same `pane` and `focus` options. An already placed
+terminal returns its pane without switching when `focus` is false. Keeping
+finishes asynchronously: it preserves the person's selection at completion,
+including any switches made while waiting. A closed or moved split target
+cancels placement instead of putting the terminal in another tab. A new-tab
+placement is also canceled if its target pane closes or leaves the space.
+For `space.new`, scripts without a caller use the chosen machine's home when
+`folder` is omitted; they never inherit the person's focused terminal's folder.
 `hc machine ls` lists machines. Use `hc run --on vps ...`, `hc exec --on vps ...`
 and `hc file ... --on vps ...` for remote work, not your local file tools.
 
@@ -59,6 +75,19 @@ and `hc file ... --on vps ...` for remote work, not your local file tools.
 object. Unknown argument names fail and list valid names. Target IDs (`id`,
 `pane`, `space`, `terminal`) must be strings; other non-null types fail before
 the current-target default can apply. Null keeps its omitted-argument meaning.
+`focus` must be a boolean (or null to use the default).
+
+`terminal.kill {terminal, confirmed?, keep_children?}`, `pane.close {pane?, confirmed?, keep_children?}`
+and `tab.close {id?, confirmed?, keep_children?}` protect team roots with live descendants.
+A team root has no live parent. People get the `team-close` dialog; CLI calls must
+pass `--confirmed true`. `--keep_children true` ends only the leader and preserves
+its entire subtree. Both team choices require core support; unsupported cores fail
+without removing panes. `--confirmed true --keep_children false` ends the whole team,
+including kept/outlive members in other tabs. Closing a whole tab also closes independent
+terminals; true preserves descendant members even inside that tab, so their tab
+stays open. Ordinary members close directly, even with their own children. Pane
+removal waits until the terminal is confirmed finished or absent; errors or live
+replies preserve the pane and show a toast.
 Use `commands` to confirm the command's exact shape:
 
 ```sh
@@ -69,6 +98,11 @@ herdr-app do pane.split '{"direction":"right","pane":"p12"}'
 terminal's screen and scrollback; Enter and Shift-Enter move between matches,
 Escape closes the bar while its find field has focus, and each terminal keeps its own query (reopening selects it, so typing replaces it).
 Clicking the terminal while the bar is open puts typing, including Escape, back in the program; the bar and its matches stay.
+
+Terminal file links may include `:line` or `:line:column` (both 1-based).
+Cmd-click on macOS, or Ctrl-click elsewhere, opens a supported local text file
+in the personal `files-markdown` panel at that source line with a brief highlight.
+Markdown file links use the same destination; plain file opens keep their usual view.
 
 It prints the created IDs (for example `{ "pane": "...", "terminal": "..." }`)
 or `{ "error": "..." }` and exits 1. Read the result, then inspect `ls` or

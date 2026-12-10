@@ -497,6 +497,118 @@ pub fn install(ctx: &Ctx<'_>, module: &Object<'_>, runtime: Weak<ShellRuntime>) 
         ),
     )?;
 
+    let search_editor = runtime.clone();
+    globals.set(
+        "__editor_search",
+        Func::from(move |ctx: Ctx<'_>, handle: EntityHandle, query: String, index: f64| -> JsResult<String> {
+            let index = search_index(&ctx, index)?;
+            let state = live_editor(&ctx, &search_editor, handle)?;
+            scope::with_current_app(|cx| {
+                let result = state.update(cx, |state, cx| state.search(query, index, cx));
+                serde_json::to_string(&result).map_err(|error| Exception::throw_type(&ctx, &error.to_string()))
+            }).ok_or_else(|| needs_call(&ctx, "search()"))?
+        }),
+    )?;
+
+    let reveal_editor = runtime.clone();
+    globals.set(
+        "__editor_reveal_line",
+        Func::from(move |ctx: Ctx<'_>, handle: EntityHandle, line: f64, column: f64| -> JsResult<()> {
+            let line = reveal_coordinate(&ctx, line)?;
+            let column = reveal_coordinate(&ctx, column)?;
+            let state = live_editor(&ctx, &reveal_editor, handle)?;
+            scope::with_current_app(|cx| state.update(cx, |state, cx| state.reveal_line(line, column, cx)))
+                .ok_or_else(|| needs_call(&ctx, "reveal_line()"))
+        }),
+    )?;
+
+    let create_text = runtime.clone();
+    globals.set(
+        "__text_view_state_new",
+        Func::from(move |ctx: Ctx<'_>, text: String| -> JsResult<EntityHandle> {
+            refuse_creation_in_render(&ctx, "TextViewState.markdown(...)")?;
+            let store = alive(&ctx, &create_text)?;
+            scope::with_current_app(|cx| {
+                store.entities().create_text_view(text, scope::current_application_generation(), cx)
+                    .map_err(|_| entity_limit_reached(&ctx))
+            }).ok_or_else(|| needs_call(&ctx, "TextViewState.markdown(...)"))?
+        }),
+    )?;
+
+    let write_text = runtime.clone();
+    globals.set(
+        "__text_view_set_text",
+        Func::from(move |ctx: Ctx<'_>, handle: EntityHandle, text: String| -> JsResult<()> {
+            let state = live_text_view(&ctx, &write_text, handle)?;
+            scope::with_current_app(|cx| state.update(cx, |state, cx| state.set_text(&text, cx)))
+                .ok_or_else(|| needs_call(&ctx, "set_text()"))
+        }),
+    )?;
+
+    let search_text = runtime.clone();
+    globals.set(
+        "__text_view_search",
+        Func::from(move |ctx: Ctx<'_>, handle: EntityHandle, query: String, index: f64| -> JsResult<String> {
+            let index = search_index(&ctx, index)?;
+            let state = live_text_view(&ctx, &search_text, handle)?;
+            scope::with_current_app(|cx| {
+                let result = state.update(cx, |state, cx| state.search(query, index, cx))
+                    .map_err(|error| Exception::throw_type(&ctx, &error.to_string()))?;
+                serde_json::to_string(&result).map_err(|error| Exception::throw_type(&ctx, &error.to_string()))
+            }).ok_or_else(|| needs_call(&ctx, "search()"))?
+        }),
+    )?;
+
+    let subscribe_text = runtime.clone();
+    globals.set(
+        "__text_view_on",
+        Func::from(move |ctx: Ctx<'_>, handle: EntityHandle, name: String, handler: Handler| -> JsResult<bool> {
+            if name != "search" {
+                return Err(Exception::throw_type(&ctx, "TextViewState event must be search"));
+            }
+            let store = alive(&ctx, &subscribe_text)?;
+            let dispatch = subscribe_text.clone();
+            let saved = handler.0;
+            let owner = InputCallbackOwner {
+                policy: scope::policy(),
+                application: scope::current_application_generation(),
+                view: scope::current_view().map(|view| view.downgrade()),
+            };
+            let subscribed = scope::with_current(|window, cx| {
+                store.entities().subscribe_text_search(handle, window, cx, move |result, window, cx| {
+                    if let Some(runtime) = dispatch.upgrade() {
+                        runtime.dispatch_search_event(&saved, &owner, result, window, cx);
+                    }
+                })
+            }).ok_or_else(|| needs_call(&ctx, "on(...)"))?;
+            if !subscribed {
+                return Err(Exception::throw_type(&ctx, "this text view state has been released"));
+            }
+            Ok(true)
+        }),
+    )?;
+
+    let discard_text = runtime.clone();
+    globals.set("__text_view_release", Func::from(move |handle: EntityHandle| {
+        discard_text.upgrade().is_some_and(|runtime| runtime.entities().release(handle))
+    }))?;
+
+    let text_element = runtime.clone();
+    globals.set(
+        "__text_view_element",
+        Func::from(move |ctx: Ctx<'_>, handle: EntityHandle| -> JsResult<SpecId> {
+            let store = alive(&ctx, &text_element)?;
+            let state = live_text_view(&ctx, &text_element, handle)?;
+            Ok(store.push_component(Component::TextView(crate::spec::TextViewSpec {
+                id: handle.to_string().into(),
+                text: Default::default(),
+                format: crate::spec::TextViewFormat::Markdown,
+                state: Some(state),
+                policy: scope::policy(),
+            })))
+        }),
+    )?;
+
     let subscribe_editor = runtime.clone();
     globals.set(
         "__editor_on",
@@ -1284,6 +1396,28 @@ fn live_editor(
         .ok_or_else(|| Exception::throw_type(ctx, "this editor state has been released"))
 }
 
+fn live_text_view(
+    ctx: &Ctx<'_>, runtime: &Weak<ShellRuntime>, handle: EntityHandle,
+) -> JsResult<gpui::Entity<gpui_base::text::TextViewState>> {
+    alive(ctx, runtime)?.entities().text_view(handle)
+        .ok_or_else(|| Exception::throw_type(ctx, "this text view state has been released"))
+}
+
+fn search_index(ctx: &Ctx<'_>, index: f64) -> JsResult<i64> {
+    if !index.is_finite() || index.fract() != 0. || index.abs() > 9_007_199_254_740_991. {
+        return Err(Exception::throw_range(ctx, "search index must be a safe integer"));
+    }
+    Ok(index as i64)
+}
+
+fn reveal_coordinate(ctx: &Ctx<'_>, coordinate: f64) -> JsResult<usize> {
+    if !coordinate.is_finite() || coordinate.fract() != 0. || coordinate < 1. {
+        return Err(Exception::throw_range(ctx, "reveal_line coordinates must be positive integers"));
+    }
+    // Saturation keeps every finite positive integer safe to clamp against the file.
+    Ok(coordinate as usize)
+}
+
 fn live_textarea(
     ctx: &Ctx<'_>,
     runtime: &Weak<ShellRuntime>,
@@ -1797,4 +1931,24 @@ fn needs_call(ctx: &Ctx<'_>, what: &str) -> rquickjs::Error {
         ctx,
         &format!("{what} needs a live host call; call it from render or an event handler"),
     )
+}
+
+#[cfg(test)]
+mod line_reveal_tests {
+    use super::*;
+
+    #[test]
+    fn reveal_line_native_bridge_rejects_invalid_and_saturates_large_coordinates() {
+        let runtime = ShellRuntime::new_isolated().unwrap();
+        runtime.with_js(|ctx| {
+            for coordinate in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0., -1., 0.5, 1.5] {
+                assert!(reveal_coordinate(ctx, coordinate).is_err());
+                let _ = ctx.catch();
+            }
+            assert_eq!(reveal_coordinate(ctx, 1.)?, 1);
+            assert_eq!(reveal_coordinate(ctx, 42.)?, 42);
+            assert_eq!(reveal_coordinate(ctx, f64::MAX)?, usize::MAX);
+            Ok(())
+        }).unwrap();
+    }
 }

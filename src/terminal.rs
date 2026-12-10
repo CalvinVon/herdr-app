@@ -42,6 +42,7 @@ enum LinkTarget {
 
 pub enum TerminalEvent {
     Peek(String),
+    OpenFile(links::Target),
     TitleChanged,
     /// The program ended.
     Ended,
@@ -1672,6 +1673,7 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, w
         let Some(row) = frame.rows.get(y as usize) else { continue };
         let color = row.get(x0 as usize).map_or(hsla(vt::theme().fg), |c| hsla(c.fg));
         let (x0, x1) = (x0 as usize, (x1 as usize + 1).min(row.len()));
+        if x0 >= x1 { continue; }
         let line = Bounds::new(at(x0, y as usize) + point(px(0.0), cell.height - px(2.0)), size(cell.width * (x1 - x0) as f32, px(1.0)));
         window.paint_quad(fill(snap_box(line), color));
     }
@@ -1910,6 +1912,8 @@ impl Render for TerminalView {
                     && let Some((target, _)) = this.link_at(ev.position)
                 {
                     match target {
+                        LinkTarget::External(target @ links::Target::File(_)) => cx.emit(TerminalEvent::OpenFile(target)),
+                        LinkTarget::External(target @ links::Target::Url(_)) if matches!(&target, links::Target::Url(url) if url.starts_with("file:///")) => cx.emit(TerminalEvent::OpenFile(target)),
                         LinkTarget::External(target) => links::open(&target),
                         LinkTarget::Terminal(address) => cx.emit(TerminalEvent::Peek(address)),
                     }

@@ -67,9 +67,46 @@ pub fn terminal_address<'a>(word: &str, source: &str, live: impl IntoIterator<It
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct FileLocation {
+    pub path: PathBuf,
+    pub line: Option<usize>,
+    pub column: Option<usize>,
+}
+
+fn split_location(path: &str) -> Option<FileLocation> {
+    let positive = |s: &str| s.parse::<usize>().ok().filter(|n| *n > 0);
+    let (head, last) = path.rsplit_once(':')?;
+    let last = positive(last)?;
+    let (path, line, column) = match head.rsplit_once(':').and_then(|(path, line)| positive(line).map(|line| (path, line))) {
+        Some((path, line)) => (path, line, Some(last)),
+        None => (head, last, None),
+    };
+    Some(FileLocation { path: PathBuf::from(path), line: Some(line), column })
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub enum Target {
     Url(String),
-    File(PathBuf),
+    File(FileLocation),
+}
+
+/// Returns local UTF-8 files and their source location for the Files panel.
+pub fn preview_file(target: &Target) -> Option<FileLocation> {
+    let location = match target {
+        Target::File(location) => location.clone(),
+        Target::Url(url) => {
+            let path = url::Url::parse(url).ok()?.to_file_path().ok()?;
+            if path.exists() { FileLocation { path, line: None, column: None } }
+            else { split_location(path.to_str()?)? }
+        },
+    };
+    let path = &location.path;
+    if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm")) { return None; }
+    let metadata = std::fs::metadata(path).ok()?;
+    if !metadata.is_file() || metadata.len() > 1_048_576 { return None; }
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.contains(&0) || std::str::from_utf8(&bytes).is_err() { return None; }
+    Some(location)
 }
 
 /// What a link opens. File paths count only when they exist here; relative
@@ -98,24 +135,19 @@ pub fn resolve(link: &str, cwd: Option<&Path>) -> Option<Target> {
     let full = if expanded.is_absolute() { expanded } else { cwd?.join(expanded) };
     // Windows ignores a trailing period when checking whether a path exists.
     if !(cfg!(windows) && full.extension().is_some_and(|ext| ext.is_empty())) && full.exists() {
-        return Some(Target::File(full));
+        return Some(Target::File(FileLocation { path: full, line: None, column: None }));
     }
     // The period ending a sentence, or `:42` / `:42:7` naming a place in the file.
-    let mut bare = full.to_str()?.strip_suffix('.').unwrap_or(full.to_str()?);
-    for _ in 0..2 {
-        match bare.rsplit_once(':') {
-            Some((head, n)) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => bare = head,
-            _ => break,
-        }
-    }
-    Path::new(bare).exists().then(|| Target::File(PathBuf::from(bare)))
+    let bare = full.to_str()?.strip_suffix('.').unwrap_or(full.to_str()?);
+    let location = split_location(bare).unwrap_or_else(|| FileLocation { path: PathBuf::from(bare), line: None, column: None });
+    location.path.exists().then_some(Target::File(location))
 }
 
 /// Hands the target to the system's default handler.
 pub fn open(target: &Target) {
     let arg = match target {
         Target::Url(u) => std::ffi::OsStr::new(u),
-        Target::File(p) => p.as_os_str(),
+        Target::File(location) => location.path.as_os_str(),
     };
     open_system(arg);
 }
@@ -169,6 +201,10 @@ fn open_system(arg: &std::ffi::OsStr) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn file(path: PathBuf) -> Target {
+        Target::File(FileLocation { path, line: None, column: None })
+    }
 
     fn first(text: &str) -> Option<&str> {
         PATTERN.find(text).unwrap().map(|m| m.as_str())
@@ -350,14 +386,17 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("herdr-links-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("src")).unwrap();
         std::fs::write(dir.join("src/main.rs"), "").unwrap();
-        let file = Target::File(dir.join("src/main.rs"));
-        assert_eq!(resolve("src/main.rs", Some(&dir)), Some(file.clone()));
-        assert_eq!(resolve("src/main.rs:42:7", Some(&dir)), Some(file.clone()));
-        assert_eq!(resolve("src/main.rs.", Some(&dir)), Some(file.clone()));
-        assert_eq!(resolve("src/.", Some(&dir)), Some(Target::File(dir.join("src/."))));
-        assert_eq!(resolve("src/..", Some(&dir)), Some(Target::File(dir.join("src/.."))));
-        assert_eq!(resolve("$PWD/src/main.rs", Some(&dir)), Some(file.clone()));
-        assert_eq!(resolve(dir.join("src/main.rs").to_str().unwrap(), None), Some(file));
+        let target = file(dir.join("src/main.rs"));
+        assert_eq!(resolve("src/main.rs", Some(&dir)), Some(target.clone()));
+        let located = FileLocation { path: dir.join("src/main.rs"), line: Some(42), column: Some(7) };
+        assert_eq!(resolve("src/main.rs:42:7", Some(&dir)), Some(Target::File(located.clone())));
+        assert_eq!(preview_file(&Target::File(located.clone())), Some(located));
+        assert_eq!(resolve("src/main.rs:42", Some(&dir)), Some(Target::File(FileLocation { path: dir.join("src/main.rs"), line: Some(42), column: None })));
+        assert_eq!(resolve("src/main.rs.", Some(&dir)), Some(target.clone()));
+        assert_eq!(resolve("src/.", Some(&dir)), Some(file(dir.join("src/."))));
+        assert_eq!(resolve("src/..", Some(&dir)), Some(file(dir.join("src/.."))));
+        assert_eq!(resolve("$PWD/src/main.rs", Some(&dir)), Some(target.clone()));
+        assert_eq!(resolve(dir.join("src/main.rs").to_str().unwrap(), None), Some(target));
         assert_eq!(resolve("src/gone.rs", Some(&dir)), None);
         assert_eq!(resolve("src/main.rs", None), None);
         assert_eq!(resolve("https://a.com/x", None), Some(Target::Url("https://a.com/x".into())));
@@ -365,8 +404,31 @@ mod tests {
         {
             let dotted = dir.join("src/main.rs.");
             std::fs::write(&dotted, "").unwrap();
-            assert_eq!(resolve("src/main.rs.", Some(&dir)), Some(Target::File(dotted)));
+            assert_eq!(resolve("src/main.rs.", Some(&dir)), Some(file(dotted)));
         }
+        let text = dir.join("a file.md");
+        std::fs::write(&text, "# heading").unwrap();
+        let plain = FileLocation { path: text.clone(), line: None, column: None };
+        assert_eq!(preview_file(&file(text.clone())), Some(plain.clone()));
+        let url = url::Url::from_file_path(&text).unwrap().to_string();
+        assert_eq!(preview_file(&Target::Url(url.clone())), Some(plain));
+        assert_eq!(preview_file(&Target::Url(format!("{url}:1356:9"))), Some(FileLocation { path: text.clone(), line: Some(1356), column: Some(9) }));
+        #[cfg(unix)]
+        {
+            let literal = dir.join("literal:42");
+            std::fs::write(&literal, "same name").unwrap();
+            assert_eq!(resolve(literal.to_str().unwrap(), None), Some(file(literal)));
+        }
+        for name in ["report.html", "report.HTM"] {
+            let html = dir.join(name);
+            std::fs::write(&html, "<h1>Report</h1>").unwrap();
+            assert_eq!(preview_file(&file(html.clone())), None);
+            assert_eq!(preview_file(&Target::Url(url::Url::from_file_path(&html).unwrap().to_string())), None);
+        }
+        std::fs::write(&text, [0, 1, 2]).unwrap();
+        assert_eq!(preview_file(&file(text)), None);
+        assert_eq!(preview_file(&file(dir.clone())), None);
+        assert_eq!(preview_file(&Target::Url("https://example.com/a.md".into())), None);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

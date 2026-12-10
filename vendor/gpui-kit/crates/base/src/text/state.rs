@@ -20,7 +20,7 @@ use gpui::{
 use crate::{
     AutoScroll, ElementExt, TextSelection,
     async_util::{Receiver, Sender, unbounded},
-    input::{self, SelectAll},
+    input::{self, SearchMatcher, SearchResult, SelectAll},
     text::{
         CodeBlockActionsFn, CodeBlockHighlighterFn, LinkClickHandlerFn, MarkdownExtensions,
         RangeHighlight, RangeHighlightError, RenderedText, TableActionsFn, TextViewStyle,
@@ -93,6 +93,14 @@ pub(super) struct LineSpan {
     pub(super) line_height: Pixels,
 }
 
+// Retain the requested occurrence while a background parse is pending.
+struct TextViewSearch {
+    query: String,
+    index: i64,
+    matcher: SearchMatcher,
+    rendered: Option<RenderedText>,
+}
+
 /// The state of a TextView.
 pub struct TextViewState {
     entity_id: EntityId,
@@ -148,6 +156,8 @@ pub struct TextViewState {
     rendered_index: Arc<OnceLock<RenderedIndex>>,
     range_highlights: Option<Arc<RangeHighlightFrame>>,
     pub(super) pending_reveal: Option<PendingReveal>,
+    search: Option<TextViewSearch>,
+    search_result: SearchResult,
     pub(super) selection_revision: usize,
     compatible_layout_update: bool,
     layout_text_style: Option<(gpui::TextStyle, Pixels)>,
@@ -156,6 +166,8 @@ pub struct TextViewState {
     _parse_task: Task<()>,
     _receive_task: Task<()>,
 }
+
+impl gpui::EventEmitter<SearchResult> for TextViewState {}
 
 impl TextViewState {
     /// Create a Markdown TextViewState.
@@ -241,6 +253,10 @@ impl TextViewState {
             rendered_index: Arc::default(),
             range_highlights: None,
             pending_reveal: None,
+            search: None,
+            search_result: SearchResult {
+                query: String::new(), count: 0, index: -1, pending: false,
+            },
             selection_revision: 0,
             compatible_layout_update: false,
             layout_text_style: None,
@@ -548,11 +564,13 @@ impl TextViewState {
             // later append extends this baseline instead of parsing the delta
             // as a standalone document.
             _ = self.tx.try_send(update_options);
+            self.refresh_search(cx);
             cx.notify();
             return;
         }
 
         _ = self.tx.try_send(update_options);
+        self.refresh_search(cx);
     }
 
     /// Whether [`Self::commit_parsed_update`] commits `parsed_update`: it is
@@ -617,7 +635,92 @@ impl TextViewState {
         if !parsed_update.selection_compatible && !self.is_selecting {
             self.reset_selection_and_adapter(cx);
         }
+        self.refresh_search(cx);
         cx.notify();
+    }
+
+    /// Search the text actually rendered, retaining the request through background parsing.
+    /// Occurrence indices wrap; an empty query clears search without changing selection.
+    pub fn search(
+        &mut self,
+        query: String,
+        index: i64,
+        cx: &mut Context<Self>,
+    ) -> Result<SearchResult, RangeHighlightError> {
+        if self.format != TextViewFormat::Markdown {
+            return Err(RangeHighlightError::Unsupported);
+        }
+        if query.is_empty() {
+            if self.search.take().is_some() {
+                self.pending_reveal = None;
+                self.clear_range_highlights(cx);
+                self.search_result = SearchResult {
+                    query, count: 0, index: -1, pending: false,
+                };
+                cx.emit(self.search_result.clone());
+            }
+            return Ok(self.search_result.clone());
+        }
+        let index = if self.search_result.count > 0 && self.search_result.query == query {
+            index.rem_euclid(self.search_result.count as i64)
+        } else {
+            index
+        };
+        if self.search.as_ref().is_some_and(|request| request.query == query && request.index == index) {
+            return Ok(self.search_result.clone());
+        }
+        match self.search.as_mut() {
+            Some(request) if request.query == query => request.index = index,
+            _ => {
+                let mut matcher = SearchMatcher::new();
+                matcher.update_query(&query, true);
+                self.search = Some(TextViewSearch { query, index, matcher, rendered: None });
+            }
+        }
+        self.refresh_search(cx);
+        Ok(self.search_result.clone())
+    }
+
+    fn refresh_search(&mut self, cx: &mut Context<Self>) {
+        let Some(mut request) = self.search.take() else { return };
+        let pending = self.committed_revision != self.revision && self.parsed_error.is_none();
+        let range = if pending || self.parsed_error.is_some() {
+            request.matcher.update_matches_in("");
+            request.rendered = None;
+            None
+        } else {
+            let text = self.rendered_text();
+            if request.rendered.as_ref() != Some(&text) {
+                request.matcher.update_matches_in(text.as_str());
+                request.rendered = Some(text);
+            }
+            request.matcher.select(request.index)
+        };
+        let result = SearchResult {
+            query: request.query.clone(),
+            count: request.matcher.len(),
+            index: request.matcher.current().map_or(-1, |ix| ix as i64),
+            pending,
+        };
+        if !pending && result.count > 0 {
+            request.index = result.index;
+        }
+        let color = self.text_view_style.selection();
+        self.set_range_highlights(
+            request.matcher.matched_ranges().iter().enumerate().map(|(ix, range)| {
+                RangeHighlight::new(range.clone(), color.opacity(if ix as i64 == result.index { 0.65 } else { 0.3 }))
+            }),
+            cx,
+        ).expect("search ranges index the current rendered text");
+        self.pending_reveal = None;
+        if let Some(range) = range {
+            self.reveal_range(range, cx).expect("search match indexes the current rendered text");
+        }
+        self.search = Some(request);
+        if self.search_result != result {
+            self.search_result = result;
+            cx.emit(self.search_result.clone());
+        }
     }
 
     /// The text this view renders, which [`RangeHighlight`] ranges index.
@@ -1156,7 +1259,14 @@ impl Render for TextViewState {
         // After `render_root`, which resets the list when the block count
         // changed other than by an append, and with it the scroll position.
         if let Some(block_ix) = reveal_block {
-            self.list_state.scroll_to_reveal_item(block_ix);
+            if block_ix >= self.list_state.logical_scroll_top().item_ix
+                && self.list_state.bounds_for_item(block_ix).is_none()
+            {
+                // Unmeasured rows have zero cached height; reveal-by-height would stay at the top.
+                self.list_state.scroll_to(gpui::ListOffset { item_ix: block_ix, offset_in_item: px(0.) });
+            } else {
+                self.list_state.scroll_to_reveal_item(block_ix);
+            }
         }
         content
     }
@@ -2560,6 +2670,56 @@ mod tests {
         }
 
         #[gpui::test]
+        fn native_search_matches_rendered_unicode_without_changing_copy(cx: &mut TestAppContext) {
+            let markdown = "# 😀 **Écho** [中文](https://example.com/hidden)\n\néCHO";
+            let state = state(markdown, cx);
+            state.update(cx, |state, cx| {
+                state.select_all(cx);
+                let selected = state.selected_text();
+                let result = state.search("écho".into(), -1, cx).unwrap();
+                assert_eq!((result.count, result.index, result.pending), (2, 1, false));
+                assert_eq!(state.selected_text(), selected);
+            });
+            assert_eq!(painted(&state, TextLeafKey::block(0), cx), [5..10]);
+            assert_eq!(painted(&state, TextLeafKey::block(markdown.rfind("éCHO").unwrap()), cx), [0..5]);
+            state.update(cx, |state, cx| {
+                assert_eq!(state.search("hidden".into(), 0, cx).unwrap().count, 0);
+                assert!(state.range_highlights.is_none());
+                assert!(state.pending_reveal.is_none());
+                assert_eq!(state.search("中文".into(), 0, cx).unwrap().count, 1);
+                let closed = state.search("".into(), 0, cx).unwrap();
+                assert_eq!((closed.count, closed.index, closed.pending), (0, -1, false));
+                assert!(state.range_highlights.is_none());
+                assert!(state.pending_reveal.is_none());
+            });
+        }
+
+        #[gpui::test]
+        fn native_search_tracks_background_replacement_and_close(cx: &mut TestAppContext) {
+            let state = state("old needle", cx);
+            state.update(cx, |state, cx| {
+                assert_eq!(state.search("needle".into(), 0, cx).unwrap().count, 1);
+                state.set_text(&format!("{}\n\nneedle needle", "long paragraph ".repeat(600)), cx);
+                assert!(state.search_result.pending);
+                assert_eq!(state.search_result.count, 0);
+                assert!(state.range_highlights.is_none());
+            });
+            cx.run_until_parked();
+            state.update(cx, |state, cx| {
+                assert_eq!((state.search_result.count, state.search_result.pending), (2, false));
+                assert!(state.range_highlights.is_some());
+                state.set_text(&format!("{}\n\nneedle", "replacement ".repeat(600)), cx);
+                state.search("".into(), 0, cx).unwrap();
+            });
+            cx.run_until_parked();
+            state.read_with(cx, |state, _| {
+                assert!(state.range_highlights.is_none());
+                assert!(state.pending_reveal.is_none());
+                assert_eq!((state.search_result.count, state.search_result.index), (0, -1));
+            });
+        }
+
+        #[gpui::test]
         fn html_text_is_unsupported(cx: &mut TestAppContext) {
             let html = cx.update(|cx| cx.new(|cx| TextViewState::html("<p>one</p>", cx)));
             cx.run_until_parked();
@@ -3280,6 +3440,36 @@ mod tests {
             reveal(&state, "paragraph 3", cx);
             assert!(!is_pending(&state, cx));
             assert!(scroll_top(&state, cx).item_ix <= 3);
+        }
+
+        #[gpui::test]
+        fn native_search_navigates_offscreen_and_repeated_requests_do_not_reveal(cx: &mut TestAppContext) {
+            let markdown = (0..200).map(|ix| {
+                if ix == 3 || ix == 150 { "😀 **Écho**".to_owned() } else { format!("paragraph {ix}") }
+            }).collect::<Vec<_>>().join("\n\n");
+            let (state, cx) = window(&markdown, Container::Scrollable, cx);
+            state.update(cx, |state, cx| {
+                let result = state.search("écho".into(), 1, cx).unwrap();
+                assert_eq!((result.count, result.index), (2, 1));
+            });
+            for _ in 0..3 { draw(cx); }
+            assert!(!is_pending(&state, cx));
+            let top = scroll_top(&state, cx);
+            assert!((140..=150).contains(&top.item_ix), "{top:?}");
+            state.update(cx, |state, cx| {
+                state.search("écho".into(), 1, cx).unwrap();
+                assert!(state.pending_reveal.is_none());
+                state.search("écho".into(), 2, cx).unwrap();
+            });
+            for _ in 0..3 { draw(cx); }
+            assert!(scroll_top(&state, cx).item_ix <= 3);
+            state.update(cx, |state, cx| {
+                state.search("écho".into(), -1, cx).unwrap();
+                state.search("".into(), 0, cx).unwrap();
+            });
+            for _ in 0..3 { draw(cx); }
+            assert!(scroll_top(&state, cx).item_ix <= 3);
+            assert!(!is_pending(&state, cx));
         }
 
         #[gpui::test]

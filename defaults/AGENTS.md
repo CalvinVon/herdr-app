@@ -527,9 +527,18 @@ valid names; they never fall back to the current target. For example, closing a
 space uses `herdr-app do space.close --id <id> --confirmed true`, not `--space`.
 Target IDs (`id`, `pane`, `space`, `terminal`) must be strings. Other non-null
 types are rejected before a current-target default applies; null means omitted.
+Creation commands `space.new`, `tab.new`, `pane.split`, `terminal.open` and
+`terminal.keep` accept `focus?: boolean` (null uses the default). Keys, clicks
+and mods default to true; CLI requests default to false and preserve the
+person's selected space, tab, pane and zoom. The CLI sends `$HC_TERMINAL_ID`
+as `caller`; omitted creation targets use that terminal's actual pane or the
+nearest parent with a pane. Explicit `space`/`pane` wins; missing/invalid
+callers require an explicit target, never the person's current selection.
+`space.new` has no existing destination; scripts without a caller default to
+the chosen machine's home when `folder` is omitted.
 The main ones:
 
-- Spaces: `space.new {name?, folder?, tab?, argv?, task?, machine?}`
+- Spaces: `space.new {name?, folder?, tab?, argv?, task?, machine?, focus?}`
   (machine: another machine from `hc machine ls`; omitted: the focused space's
   machine for keys and clicks, this computer for scripts; `""`: this computer.
   The space lives there, its
@@ -538,20 +547,21 @@ The main ones:
   `space.close {id?, confirmed?}`, `space.rename {id?, name}` ("": Herdr's name again),
   `space.move {id, index}`, `space.select {index | id}`, `space.next`, `space.prev`.
   With no `argv`, the target core chooses that machine's default shell (PowerShell 7 when available on Windows).
-- Tabs: `tab.new {name?, space?, folder?, argv?, task?}` (argv: an
+- Tabs: `tab.new {name?, space?, folder?, argv?, task?, focus?}` (argv: an
   agent to run, task: its first message). Agents run in your interactive
   shell (including fish), which stays open after the agent exits. A terminal
   that exits with a nonzero code within two seconds of launch shows an error
   toast with its exit code and last output lines. Or `tab.new {name?, space?, mod,
-  props?}` for a tab whose only pane is a mod (a file, a board; split a shell
-  in beside it like any tab), `tab.close {id?, confirmed?}` (closing the last tab
-  closes its space and asks first unless confirmed),
+  props?, focus?}` for a tab whose only pane is a mod (a file, a board; split a shell
+  in beside it like any tab), `tab.close {id?, confirmed?, keep_children?}` (targets
+  that tab, including independent terminals; keep_children preserves all descendants,
+  even those in the same tab, so their tab stays open),
   `tab.rename {id?, name}` ("": its number again), `tab.move {id, index}`,
   `tab.select {index | id}`, `tab.next`, `tab.prev`,
   `tab.settle {id?}`, `tab.unsettle {id?}` (index, next and prev
   skip settled tabs).
-- Panes: `pane.split {direction: "right" | "down", pane?, argv? | mod?, props?}` (a new
-  terminal, or a mod pane), `pane.close {pane?}`,
+- Panes: `pane.split {direction: "right" | "down", pane?, argv? | mod?, props?, focus?}` (a new
+  terminal, or a mod pane), `pane.close {pane?, confirmed?, keep_children?}`,
   `pane.zoom {pane?}`, `pane.focus {pane | terminal}`, `pane.go {direction}`, `pane.swap {direction}`.
   `pane.go` prefers the most recently focused pane along the nearest edge in that
   direction; unvisited panes fall back to overlap, then top/left layout order.
@@ -564,9 +574,21 @@ The main ones:
   `terminal.show` fail, as do `terminal.open`/`terminal.keep` with place right/down.
   They never act on the terminal's source pane. An explicit `pane` still targets that
   model pane; composition edits belong to the mod (edit its layout instead).
-- Terminals: `terminal.open {argv?, folder?, place?, name?}` (`folder` sets the
-  starting directory for tabs and right/down splits, with or without `argv`), `terminal.kill {terminal}`,
-  `terminal.keep {terminal, place?}`, `terminal.park {terminal}`,
+- Terminals: `terminal.open {argv?, folder?, place?, name?, pane?, focus?}` (`folder` sets the
+  starting directory for tabs and right/down splits, with or without `argv`), `terminal.kill {terminal, confirmed?, keep_children?}`,
+  `terminal.keep {terminal, place?, pane?, focus?}` (`pane` selects the split target,
+  or the space for a new tab; an existing pane is returned without focusing when
+  `focus` is false). Keep finishes asynchronously and preserves the latest user
+  selection at completion. A closed/moved split target cancels placement instead
+  of falling back to another pane/tab; a new-tab target must remain in its space.
+  A team leader has no live parent and has live descendants. Closing a leader asks
+  through the `team-close` dialog; scripts must pass `confirmed: true`.
+  `keep_children: true` ends only the leader, preserving its whole subtree (requires
+  core support). `confirmed: true, keep_children: false` ends every descendant,
+  including kept/outlive members in other tabs. Ordinary members close directly, even with
+  their own children, including their last pane/tab. Panes disappear only when
+  the terminal is confirmed finished or absent; errors or live replies keep them and show a toast.
+  `terminal.park {terminal}`,
   `terminal.peek {terminal}` (peek over the tab, with keep-as-tab and close),
   `terminal.show {terminal?, pane?}`, `terminal.search` (screen and scrollback;
   find bar state stays with that terminal), `terminal.copy`, `terminal.paste` (copied
@@ -923,6 +945,12 @@ language, value, readonly, font_family: settings().font_family, syntax: {
 keyword: theme().ansi5, ... } })` + `Editor.new(state)` is a code view (readonly)
 or editor with syntax highlighting, line numbers and folding. A viewer opens
 beside the shell as a pane: `pane.split {direction, mod, props: { file }}`.
+Terminal file links with `:line` or `:line:column` keep their 1-based source location.
+The personal `files-markdown` panel receives `shared("files-markdown.open")` as a
+path string, or `{path, line, column}` for a source location. Use
+`EditorState.reveal_line(line, column = 1)` from an event/task to reveal that row
+and highlight it briefly, without searching for its text; repeated requests restart
+the highlight. Plain file opens and external links keep their existing behavior.
 The full surface is in `gpui-kit.d.ts` next to this file.
 
 ### The `herdr` module
@@ -965,9 +993,14 @@ All of it is in `herdr.d.ts`. In short:
   or centered. `key: "name"` remembers its spot (opening that key again
   replaces it); `keep: true` with a key reopens it on the next start. A
   layout switch closes windows; kept ones come back with their layout.
+  With a layout, `drag_handle: "title"` limits dragging to the block with explicit
+  `id: "title"` (use the layout id, without Herdr's internal overlay prefix).
+  Content stays selectable; controls in the title block can still stop mouse down.
+  A missing or hidden handle block disables dragging. Omit `drag_handle` for the
+  existing any-unhandled-press behavior; other kinds and single-mod overlays ignore it.
   A window can hold a layout, terminals too: a terminal keeps its presses
   (selecting text), so give it a mod block to drag by, a title bar:
-  `openOverlay({ kind: "window", key: "t7", width: 600, height: 400, layout: { type: "column", children: [{ type: "block", size: { px: 28 }, content: { mod: "my-titlebar" } }, { type: "block", content: { terminal: "t7" } }] } })`.
+  `openOverlay({ kind: "window", key: "t7", drag_handle: "title", width: 600, height: 400, layout: { type: "column", children: [{ id: "title", type: "block", size: { px: 28 }, content: { mod: "my-titlebar" } }, { type: "block", content: { terminal: "t7" } }] } })`.
 - Machine: `exec(cmd, args, { cwd, on })` (the user's real environment; use this,
   not `process.run`; `on: space.machine` runs there, omitted means local).
   It rejects if the program cannot start or the machine cannot be reached.

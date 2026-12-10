@@ -32,6 +32,8 @@ use gpui_base::input::{
     TextareaState,
 };
 use gpui_base::slider::{SliderEvent, SliderScale, SliderState, SliderValue};
+use gpui_base::text::TextViewState;
+use gpui_base::input::SearchResult;
 use gpui_base::{CalendarEvent, CalendarState, OtpEvent, OtpState};
 
 use crate::{
@@ -92,6 +94,11 @@ enum Record {
         // HERDR: presentation overrides stay with the retained script editor.
         font_family: Option<String>,
         font_size: Option<f32>,
+        application: Option<Rc<ApplicationGeneration>>,
+        subscriptions: Vec<Subscription>,
+    },
+    TextView {
+        state: Entity<TextViewState>,
         application: Option<Rc<ApplicationGeneration>>,
         subscriptions: Vec<Subscription>,
     },
@@ -303,6 +310,7 @@ impl EntityStore {
             Record::Textarea { .. } => Some("TextareaState"),
             // HERDR: expose the distinct code-editor handle type.
             Record::Editor { .. } => Some("EditorState"),
+            Record::TextView { .. } => Some("TextViewState"),
             Record::Calendar { .. } => Some("CalendarState"),
             Record::Slider { .. } => Some("SliderState"),
             Record::Otp { .. } => Some("OtpState"),
@@ -500,6 +508,44 @@ impl EntityStore {
                 ..
             }) => (font_family.clone(), *font_size),
             _ => (None, None),
+        }
+    }
+
+    pub(crate) fn create_text_view(
+        &mut self,
+        text: String,
+        application: Option<Rc<ApplicationGeneration>>,
+        cx: &mut App,
+    ) -> Result<EntityHandle, EntityLimitError> {
+        self.ensure_capacity()?;
+        let state = cx.new(|cx| TextViewState::markdown(&text, cx));
+        self.push(Record::TextView { state, application, subscriptions: Vec::new() })
+    }
+
+    pub(crate) fn text_view(&self, handle: EntityHandle) -> Option<Entity<TextViewState>> {
+        match self.record(handle) {
+            Some(Record::TextView { state, .. }) => Some(state.clone()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn subscribe_text_search(
+        &mut self,
+        handle: EntityHandle,
+        window: &mut Window,
+        cx: &mut App,
+        handler: impl Fn(&SearchResult, &mut Window, &mut App) + 'static,
+    ) -> bool {
+        let Some(state) = self.text_view(handle) else { return false };
+        let subscription = window.subscribe(&state, cx, move |_, result: &SearchResult, window, cx| {
+            handler(result, window, cx);
+        });
+        match self.record_mut(handle) {
+            Some(Record::TextView { subscriptions, .. }) => {
+                subscriptions.push(subscription);
+                true
+            }
+            _ => false,
         }
     }
 
@@ -1018,6 +1064,7 @@ impl EntityStore {
                 }
                 // HERDR: unload editors and their subscriptions with the owning mod.
                 | Record::Editor { application: owner, .. }
+                | Record::TextView { application: owner, .. }
                 | Record::Slider {
                     application: owner, ..
                 }
@@ -1159,7 +1206,7 @@ impl EntityStore {
     }
 
     // HERDR: test the native editing/readonly behavior behind script handles.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "render-test-support"))]
     pub(crate) fn first_editor(&self) -> Option<Entity<EditorState>> {
         self.records
             .values()
@@ -1167,6 +1214,14 @@ impl EntityStore {
                 Record::Editor { state, .. } => Some(state.clone()),
                 _ => None,
             })
+    }
+
+    #[cfg(any(test, feature = "render-test-support"))]
+    pub(crate) fn first_text_view(&self) -> Option<Entity<TextViewState>> {
+        self.records.values().find_map(|stored| match &stored.record {
+            Record::TextView { state, .. } => Some(state.clone()),
+            _ => None,
+        })
     }
 
     #[cfg(test)]

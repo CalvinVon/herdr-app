@@ -1,5 +1,10 @@
 # Herdr changelog
 
+## Unreleased
+
+### Fixed
+- Agents create terminals beside their initiating conversation, even while you view another space or tab. Background creation keeps your selection and zoom, including switches made while a terminal is being kept.
+
 ## [0.1.13] - 2026-11-04
 <!-- spotlight macos -->
 
