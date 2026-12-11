@@ -10,21 +10,18 @@ To reproduce the interface, install both this native build and the companion lay
 
 ### macOS setup
 
-Install the Xcode Command Line Tools, Rust 1.95.0 or newer, and Zig 0.16.0, with `cargo` and `zig` on PATH. Clone the submodule as well:
+For the complete interface, ask your agent to install [Herdr Layout Company](https://github.com/CalvinVon/herdr-layout-company) using its root `AGENTS.md`. Its manifest pins this custom native build and the patched Core, checks prerequisites, backs up existing configuration and merges the personal layouts:
 
 ```sh
-git clone --recurse-submodules --branch custom/personal-layout https://github.com/CalvinVon/herdr-app.git herdr-app-src
 git clone https://github.com/CalvinVon/herdr-layout-company.git
-cd herdr-app-src
-cargo build --locked
-bash scripts/install-macos
-cd ../herdr-layout-company
-python3 scripts/install.py
+cd herdr-layout-company
+python3 scripts/install.py --check --json
+python3 scripts/install.py --layout office --json
 ```
 
-The app installer creates a release build in `~/Applications/Herdr.app` and updates `~/.local/bin/herdr-app`. Quit the old app yourself and open that exact app bundle; an older `/Applications/Herdr.app` is a separate installation. The companion installer installs both themes, personal mods/layouts and key bindings. Build-from-source apps do not auto-update over the native extensions.
+The supported automated path is macOS with Xcode Command Line Tools, Rust 1.95.0 or newer, Python 3, Git and Node.js 22.13 or newer. The installer downloads its pinned Zig when required. It builds the native App in `~/Applications/Herdr.app`, installs the personal mods/themes, and verifies the selected layout. Existing Core restarts require explicit authorization; the installer never kills the person's app to force an update. Magpie, coding-agent CLIs and the optional TTT editor use the person's own services.
 
-Full Team close behavior additionally requires the companion [Core v0.1.22 patch](https://github.com/CalvinVon/herdr-layout-company/blob/main/docs/herdr-core-v0.1.22-team-close.patch). Build that Core as described in the layout repository before using the Team close controls; an unpatched Core cannot preserve members when closing a leader.
+For native development only, clone this repository with `--recurse-submodules --branch custom/personal-layout`, then run `cargo build --locked`. Official App downloads do not include these extensions. Build-from-source apps do not auto-update over them.
 
 The upstream documentation below remains available for reference. Its official-release installation commands do not install this customized build.
 
