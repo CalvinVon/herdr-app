@@ -53,6 +53,9 @@
 // **Not reachable at all.** `value` and `entities`: a `Bridged` and an entity
 // handle are the runtime talking to itself.
 pub(crate) mod a11y;
+#[cfg(all(feature = "render-test-support", feature = "quickjs"))]
+#[doc(hidden)]
+pub use engine::quickjs::cache_test_support;
 pub mod action;
 pub(crate) mod assets;
 pub(crate) mod capability;

@@ -76,6 +76,27 @@ pub enum Target {
     File(PathBuf),
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct FileLocation {
+    pub path: PathBuf,
+    pub line: Option<usize>,
+    pub column: Option<usize>,
+}
+
+/// Eligible local text files for the personal Files panel.
+pub fn preview_file(target: &Target) -> Option<FileLocation> {
+    let path = match target {
+        Target::File(path) => path.clone(),
+        Target::Url(url) => existing_file_url(url, false)?,
+    };
+    if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm")) { return None; }
+    let metadata = std::fs::metadata(&path).ok()?;
+    if !metadata.is_file() || metadata.len() > 1_048_576 { return None; }
+    let bytes = std::fs::read(&path).ok()?;
+    if bytes.contains(&0) || std::str::from_utf8(&bytes).is_err() { return None; }
+    Some(FileLocation { path, line: None, column: None })
+}
+
 fn has_scheme(link: &str) -> bool {
     link.split_once(':').is_some_and(|(s, _)| {
         s.len() > 1 && s.starts_with(|c: char| c.is_ascii_alphabetic()) && s.chars().all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c))
@@ -361,15 +382,28 @@ pub struct Click {
     /// Each mod receives the link view selected by its first matching rule.
     pub handlers: Vec<(String, Value)>,
     pub native: Option<Target>,
+    pub file_location: Option<FileLocation>,
 }
 
 impl Resolved {
+    fn file_location(&self) -> Option<FileLocation> {
+        let Target::File(path) = self.native.as_ref()? else { return None };
+        let position = if let Some((_, source)) = handler_file_uri(&self.raw) {
+            let exact = decode_file_url_path(source).map(|p| file_url_path(&p));
+            if exact.as_ref() == Some(path) { None } else { place(source, without_suffix(source, true)) }
+        } else {
+            place(&self.raw, &self.raw[..self.spelling_end])
+        };
+        Some(FileLocation { path: path.clone(), line: position.map(|p| p.0 as usize), column: position.and_then(|p| p.1).map(|c| c as usize) })
+    }
+
     pub fn click(self, active: &Handlers) -> Option<Click> {
+        let file_location = self.file_location();
         let Self { raw, spelling_end, remote, native, guest, guest_file } = self;
         let raw = raw.as_str();
         let spelling = &raw[..spelling_end];
         if active.is_empty() {
-            return native.map(native_click);
+            return native.map(|native| native_click(native, file_location));
         }
 
         let is_url = has_scheme(raw);
@@ -430,16 +464,16 @@ impl Resolved {
             handlers.push((id.clone(), link.clone()));
         }
         if handlers.is_empty() {
-            return native.map(native_click);
+            return native.map(|native| native_click(native, file_location));
         }
 
         let native = if remote && file_spelling.is_some() { None } else { native };
-        Some(Click { handlers, native })
+        Some(Click { handlers, native, file_location })
     }
 }
 
-fn native_click(native: Target) -> Click {
-    Click { handlers: Vec::new(), native: Some(native) }
+fn native_click(native: Target, file_location: Option<FileLocation>) -> Click {
+    Click { handlers: Vec::new(), native: Some(native), file_location }
 }
 
 /// Returns true when a mod handles the click and false when native opening can proceed.
@@ -694,8 +728,9 @@ mod tests {
             let payload = hit.as_ref().and_then(|click| click.handlers.first().map(|(_, link)| link));
             assert_eq!(payload, expected_payload.as_ref(), "handler payload for {text}");
             assert_eq!(hit.and_then(|click| click.native), expected_pass, "opener after pass for {text}");
-            assert_eq!(click(&Vec::new()), expected_native.clone().map(native_click), "no handlers for {text}");
-            assert_eq!(click(&unmatched), expected_native.map(native_click), "no rule matched {text}");
+            let expected = expected_native.map(|native| (Vec::<(String, Value)>::new(), Some(native)));
+            assert_eq!(click(&Vec::new()).map(|click| (click.handlers, click.native)), expected, "no handlers for {text}");
+            assert_eq!(click(&unmatched).map(|click| (click.handlers, click.native)), expected, "no rule matched {text}");
         }
         let at = "peer/t7".len() - 1;
         assert_eq!(terminal_address(&"peer/t7"[word("peer/t7", at).unwrap()], "t1", ["peer/t7"]).as_deref(), Some("peer/t7"));
@@ -809,8 +844,8 @@ mod tests {
                     assert_eq!(hit.handlers, [("urls".to_owned(), url)], "{raw}");
                     assert_eq!(hit.native, native, "{raw}");
                     assert_eq!(
-                        resolve(&raw, None, remote).click(&unmatched),
-                        original.clone().map(native_click),
+                        resolve(&raw, None, remote).click(&unmatched).map(|click| (click.handlers, click.native)),
+                        original.clone().map(|native| (Vec::<(String, Value)>::new(), Some(native))),
                         "{raw}"
                     );
                 }
@@ -1114,6 +1149,40 @@ mod tests {
         ] {
             assert_eq!(native_target(&url, None), Some(Target::Url(url.clone())), "{url}");
         }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn native_preview_preserves_coordinates_and_literal_names() {
+        let dir = std::env::temp_dir().join(format!("herdr-native-preview-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("source.md");
+        std::fs::write(&path, "# heading\n中文").unwrap();
+        let click = resolve("./source.md:42:7", Some(&dir), false).click(&Vec::new()).unwrap();
+        assert_eq!(click.file_location, Some(FileLocation { path: path.clone(), line: Some(42), column: Some(7) }));
+        assert_eq!(preview_file(click.native.as_ref().unwrap()), Some(FileLocation { path: path.clone(), line: None, column: None }));
+        let url = format!("file://{}{}", if cfg!(windows) { "/" } else { "" }, path.to_string_lossy().replace('\\', "/"));
+        let click = resolve(&format!("{url}:42:7"), None, false).click(&Vec::new()).unwrap();
+        assert_eq!(click.file_location, Some(FileLocation { path: path.clone(), line: Some(42), column: Some(7) }));
+        #[cfg(unix)]
+        {
+            let literal = dir.join("literal:42");
+            std::fs::write(&literal, "literal").unwrap();
+            for raw in [literal.to_string_lossy().into_owned(), format!("file://{}", literal.display())] {
+                let click = resolve(&raw, None, false).click(&Vec::new()).unwrap();
+                assert_eq!(click.file_location, Some(FileLocation { path: literal.clone(), line: None, column: None }));
+            }
+        }
+        for name in ["report.html", "report.HTM", "binary.md"] {
+            let excluded = dir.join(name);
+            std::fs::write(&excluded, [0, 1, 2]).unwrap();
+            assert_eq!(preview_file(&Target::File(excluded)), None);
+        }
+        let large = dir.join("large.md");
+        std::fs::File::create(&large).unwrap().set_len(1_048_577).unwrap();
+        assert_eq!(preview_file(&Target::File(large)), None);
+        assert_eq!(preview_file(&Target::File(dir.clone())), None);
+        assert_eq!(preview_file(&Target::Url("https://example.com/a.md".into())), None);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

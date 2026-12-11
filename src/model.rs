@@ -328,22 +328,24 @@ impl Model {
         true
     }
 
-    /// Splits `target` (a pane) with a new terminal pane and focuses it.
-    pub fn split(&mut self, target: &str, axis: Axis, new_pane: &str, address: &str) -> bool {
-        self.split_with(target, axis, pane(new_pane, address))
+    /// Splits `target` (a pane) with a new terminal pane, optionally focusing it.
+    pub fn split(&mut self, target: &str, axis: Axis, new_pane: &str, address: &str, focus: bool) -> bool {
+        self.split_with(target, axis, pane(new_pane, address), focus)
     }
 
     /// Splits a pane with any block: a terminal, or a mod (a viewer beside the shell).
-    pub fn split_with(&mut self, target: &str, axis: Axis, block: Node) -> bool {
+    pub fn split_with(&mut self, target: &str, axis: Axis, block: Node, focus: bool) -> bool {
         let machine = self.space_of(target).and_then(|s| s.machine.clone());
         let container = self.fresh_id_on("s", machine.as_deref());
-        let new_pane = block.id.clone();
+        let new_pane = focus.then(|| block.id.clone());
         let Some(c) = self.tab_of_mut(target) else { return false };
         if !c.root.split(target, axis, block, container) {
             return false;
         }
-        c.zoomed = None;
-        c.focus(&new_pane);
+        if let Some(new_pane) = new_pane {
+            c.zoomed = None;
+            c.focus(&new_pane);
+        }
         true
     }
 
@@ -765,7 +767,7 @@ mod tests {
     fn tab_move_refuses_panes_and_containers_and_leaves_the_tabs_alone() {
         let mut m = Model::default();
         m.add_space("s1", "api", "/src", Tab::new("c1", "", "x1", "t1"));
-        m.split("x1", crate::layout::Axis::Column, "x2", "t2");
+        m.split("x1", crate::layout::Axis::Column, "x2", "t2", true);
         m.add_tab("s1", Tab::new("c2", "", "x3", "t3"));
         // The column split wraps x1 and x2 in a container of their own, inside the tab's root.
         let inner = &m.tab("c1").unwrap().root.children()[0];
@@ -884,7 +886,7 @@ mod tests {
     fn a_mod_is_a_pane_beside_terminals() {
         let mut m = model_with_one();
         let viewer = Node::block("x2", Content::Mod { name: "markdown".into(), props: json!({ "file": "README.md" }) });
-        assert!(m.split_with("x1", Axis::Row, viewer));
+        assert!(m.split_with("x1", Axis::Row, viewer, true));
         let c = m.tab("c1").unwrap();
         assert_eq!(c.root.panes().len(), 2);
         assert_eq!(c.focused.as_deref(), Some("x2"));
@@ -900,8 +902,8 @@ mod tests {
         use crate::layout::Edge;
         for edge in [None, Some(Edge::Left), Some(Edge::Right), Some(Edge::Top), Some(Edge::Bottom)] {
             let mut m = model_with_one();
-            m.split("x1", Axis::Row, "x2", "t2");
-            m.split("x2", Axis::Column, "x3", "t3");
+            m.split("x1", Axis::Row, "x2", "t2", true);
+            m.split("x2", Axis::Column, "x3", "t3", true);
             assert!(m.move_pane("x1", "x3", edge));
             assert_eq!(m.focused_pane().as_deref(), Some("x1"));
             for (pane, address) in [("x1", "t1"), ("x2", "t2"), ("x3", "t3")] {
@@ -927,7 +929,7 @@ mod tests {
         use crate::layout::{Edge, Size};
         for old_size in [Some(Size::Weight { weight: 0.5 }), Some(Size::Px { px: 200. })] {
             let mut m = model_with_one();
-            m.split("x1", Axis::Row, "x2", "t2");
+            m.split("x1", Axis::Row, "x2", "t2", true);
             m.tab_of_mut("x2").unwrap().root.find_mut("x2").unwrap().size = old_size;
             assert!(m.move_pane("x2", "x1", Some(Edge::Bottom)));
             let parent = m.active_tab().unwrap().root.parent_of("x2").unwrap();
@@ -960,8 +962,8 @@ mod tests {
 
     fn three_panes_and_another_tab() -> Model {
         let mut m = model_with_one();
-        m.split("x1", Axis::Row, "x2", "t2");
-        m.split("x2", Axis::Row, "x3", "t3");
+        m.split("x1", Axis::Row, "x2", "t2", true);
+        m.split("x2", Axis::Row, "x3", "t3", true);
         m.add_tab("p1", Tab::new("c2", "docs", "x4", "t4"));
         m.select_tab("c1");
         m.focus_pane("x1");
@@ -1013,7 +1015,7 @@ mod tests {
     #[test]
     fn splits_focus_the_new_pane_and_closing_it_moves_focus() {
         let mut m = model_with_one();
-        assert!(m.split("x1", Axis::Row, "x9", "t9"));
+        assert!(m.split("x1", Axis::Row, "x9", "t9", true));
         assert_eq!(m.focused_pane().as_deref(), Some("x9"));
         assert_eq!(m.remove_pane("x9"), (false, false));
         assert_eq!(m.focused_pane().as_deref(), Some("x1"));
@@ -1024,19 +1026,19 @@ mod tests {
     #[test]
     fn closing_the_focused_pane_goes_back_to_the_one_before() {
         let mut m = model_with_one();
-        m.split("x1", Axis::Row, "x2", "t2");
-        m.split("x2", Axis::Row, "x3", "t3");
+        m.split("x1", Axis::Row, "x2", "t2", true);
+        m.split("x2", Axis::Row, "x3", "t3", true);
         // From x2 to x3; closing x3 lands on x2, not on the first pane.
         m.remove_pane("x3");
         assert_eq!(m.focused_pane().as_deref(), Some("x2"));
         // Clicked around: x1, then x2; close x2 and it's x1.
-        m.split("x2", Axis::Row, "x4", "t4");
+        m.split("x2", Axis::Row, "x4", "t4", true);
         m.focus_pane("x1");
         m.focus_pane("x4");
         m.remove_pane("x4");
         assert_eq!(m.focused_pane().as_deref(), Some("x1"));
         // The one before is gone too: the next one back that's still there.
-        m.split("x2", Axis::Row, "x5", "t5");
+        m.split("x2", Axis::Row, "x5", "t5", true);
         m.focus_pane("x2");
         m.remove_pane("x5");
         m.remove_pane("x2");
@@ -1088,7 +1090,7 @@ mod tests {
     #[test]
     fn focusing_another_pane_in_a_zoomed_tab_moves_the_zoom() {
         let mut m = model_with_one();
-        assert!(m.split("x1", Axis::Row, "x2", "t2"));
+        assert!(m.split("x1", Axis::Row, "x2", "t2", true));
         m.tab_mut("c1").unwrap().zoomed = Some("x2".into());
         assert!(m.focus_pane("x1"));
         assert_eq!(m.tab("c1").unwrap().zoomed.as_deref(), Some("x1"));
@@ -1103,7 +1105,7 @@ mod tests {
         let mut m = model_with_one();
         // A tab with one pane doesn't zoom.
         assert!(!m.toggle_zoom("x1"));
-        assert!(m.split("x1", Axis::Row, "x2", "t2"));
+        assert!(m.split("x1", Axis::Row, "x2", "t2", true));
         assert!(m.focus_pane("x2"));
         // Zooming the other pane (its header's button) shows it and gives it the keyboard.
         assert!(m.toggle_zoom("x1"));
@@ -1119,8 +1121,8 @@ mod tests {
     #[test]
     fn a_tab_left_with_one_pane_is_not_zoomed() {
         let mut m = model_with_one();
-        m.split("x1", Axis::Row, "x2", "t2");
-        m.split("x2", Axis::Row, "x3", "t3");
+        m.split("x1", Axis::Row, "x2", "t2", true);
+        m.split("x2", Axis::Row, "x3", "t3", true);
         // A hidden pane closes (its program exits): two are left, x1 stays zoomed.
         assert!(m.toggle_zoom("x1"));
         m.remove_pane("x3");

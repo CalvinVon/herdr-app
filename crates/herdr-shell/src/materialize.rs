@@ -1088,6 +1088,29 @@ fn materialize_component(
         Component::Registered(_) => {
             unreachable!("registered components dispatch before the built-in component match")
         }
+        Component::ChildView(child) if child.cached => {
+            let MaterializeParts { refinement, behavior, states, children, .. } = *parts;
+            if !matches!(refinement.size.width, Some(gpui::Length::Definite(_)))
+                || !matches!(refinement.size.height, Some(gpui::Length::Definite(_)))
+            {
+                let message = "Entity.cached() requires explicit non-auto width and height";
+                tracing::error!("{message}");
+                FACTORY_MATERIALIZE_ERRORS.with(|frames| {
+                    if let Some(held) = frames.borrow_mut().last_mut()
+                        && held.is_none()
+                    {
+                        *held = Some(anyhow::anyhow!(message));
+                    }
+                });
+                return div().child(message).into_any_element();
+            }
+            let cached = child.view().clone()
+                .cached(StyleRefinement::default().size_full())
+                .into_any_element();
+            let mut contents = smallvec::smallvec![cached];
+            contents.extend(children);
+            flex_element(runtime, div(), id, refinement, behavior, states, contents, window, cx)
+        }
         Component::ChildView(child) => child.view().clone().into_any_element(),
         Component::Div | Component::HFlex | Component::VFlex => {
             materialize_flex_component(runtime, id, component, parts, window, cx)
@@ -1231,9 +1254,14 @@ fn materialize_text_view(
     } = *parts;
     // HERDR: a cheap clone, for the offsets below.
     let source_text = spec.text.clone();
-    let mut view = match spec.format {
-        crate::spec::TextViewFormat::Html => TextView::html(spec.id, spec.text),
-        crate::spec::TextViewFormat::Markdown => TextView::markdown(spec.id, spec.text),
+    let state = spec.state.as_ref().map(gpui::Entity::downgrade);
+    let mut view = if let Some(state) = &spec.state {
+        TextView::new(state)
+    } else {
+        match spec.format {
+            crate::spec::TextViewFormat::Html => TextView::html(spec.id, spec.text),
+            crate::spec::TextViewFormat::Markdown => TextView::markdown(spec.id, spec.text),
+        }
     }
     .style(TextViewStyle::from_theme(&Theme::global(cx)));
     if let Some(selectable) = behavior.selectable {
@@ -1247,8 +1275,12 @@ fn materialize_text_view(
     }
     // HERDR: highlights and selection reports, in UTF-16 offsets of
     // the Markdown source, the way a script indexes its strings.
+    let retained_text = spec.state.as_ref()
+        .filter(|_| !behavior.text_highlights.is_empty())
+        .map(|state| state.read(cx).rendered_text());
     for &(start, end, color) in &behavior.text_highlights {
-        if let Some(range) = utf16_range_to_bytes(&source_text, start..end) {
+        let source = retained_text.as_ref().map_or(source_text.as_ref(), |text| text.source());
+        if let Some(range) = utf16_range_to_bytes(source, start..end) {
             view = view.highlight_source_range(range, color);
         }
     }
@@ -1258,8 +1290,11 @@ fn materialize_text_view(
             callback,
         );
         view = view.on_selection_change(move |selection, window, cx| {
+            let retained_text = state.as_ref().and_then(gpui::WeakEntity::upgrade)
+                .map(|state| state.read(cx).rendered_text());
             let value = selection.map_or(crate::HostValue::Null, |selection| {
-                selection_value(&source_text, selection)
+                let source = retained_text.as_ref().map_or(source_text.as_ref(), |text| text.source());
+                selection_value(source, selection)
             });
             route.emit(value, window, cx);
         });

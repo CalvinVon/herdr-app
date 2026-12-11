@@ -30,23 +30,23 @@ const fn cmd(name: &'static str, args: &'static [Arg], about: &'static str) -> C
 pub const COMMANDS: &[Command] = &[
     // What exists.
     cmd("space.new", &[opt("name"), opt("folder"), opt("tab"), opt("argv"), opt("task"), opt("machine"), opt("focus")],
-        "Make a space: its name (default: none, so it's called after where its first terminal is), the folder its terminals start in (default: the focused terminal's), its first tab's name (default: none, so it's called by its number), optionally an agent (argv) and its first message (task), and the machine it lives on (`hc machine ls`; default the focused space's machine for keys and clicks, this computer for scripts; empty string: this computer; its terminals start in that machine's home unless folder). It is shown at once; focus false keeps the shown space and tab (with no space shown, the new space is shown)."),
+        "Make a space with its first terminal and optional agent (argv/task). machine defaults to the focused space's for keys/clicks, this computer for scripts; empty string chooses this computer. folder defaults to the initiating terminal's folder on that machine, else its home. focus defaults to true for keys/clicks, false for scripts."),
     cmd("space.close", &[opt("id"), opt("confirmed")], "Close a space and end its terminals (asks first unless confirmed)."),
     cmd("space.rename", &[opt("id"), opt("name")], "Rename a space (asks the person when no name; an empty name: called after where its first terminal is again)."),
     cmd("space.move", &[req("id"), req("index")], "Move a space to a position (1 = first)."),
     cmd("tab.new", &[opt("name"), opt("space"), opt("folder"), opt("argv"), opt("task"), opt("mod"), opt("props"), opt("focus")],
-        "Make a tab in a space (default: the selected one; name default: none, so it's called by its number) with a terminal in folder (default: the focused terminal's), optionally an agent (argv) and its first message (task); or with a mod as its only pane (`mod`, its `props`: a file, a board). It is shown at once; focus false adds it last in its space and keeps the shown space and the target space's selected tab. With no space open, a person's new tab starts a space (as space.new)."),
-    cmd("tab.close", &[opt("id"), opt("confirmed")], "Close a tab and end its terminals."),
+        "Make a tab with a terminal or mod/props. space defaults to the caller's space for scripts, the selected space for keys/clicks. folder follows the initiating terminal. focus defaults to true for keys/clicks, false for scripts. With no space open, a person's new tab starts a space."),
+    cmd("tab.close", &[opt("id"), opt("confirmed"), opt("keep_children")], "Close the targeted tab's terminals. Team roots with live descendants require confirmation. keep_children preserves their subtrees, including members in this tab; confirmed whole-team closure ends all descendants, including kept members elsewhere. Ordinary members close directly. Remove panes only after the terminal is confirmed finished or absent."),
     cmd("tab.rename", &[opt("id"), opt("name")], "Rename a tab (asks the person when no name; an empty name: called by its number again)."),
     cmd("tab.move", &[opt("id"), opt("index"), opt("by")], "Move a tab (the active one if no id) to a position in its space (1 = first), or `by` places left (-) or right (+), wrapping."),
-    cmd("pane.split", &[req("direction"), opt("pane"), opt("argv"), opt("mod"), opt("props")], "Split a pane (default: the focused one) \"right\" or \"down\" with a new terminal, or with a mod (`mod`, its `props`) beside it."),
-    cmd("pane.close", &[opt("pane")], "Close a pane and end its terminal."),
-    cmd("terminal.open", &[opt("argv"), opt("folder"), opt("place"), opt("name")], "Start a terminal: as a new tab (place \"tab\", default), or \"right\"/\"down\" of the focused pane."),
-    cmd("terminal.keep", &[req("terminal"), opt("place")], "Give a running terminal without a pane (a sub-agent) a pane: a new tab, or \"right\"/\"down\"."),
+    cmd("pane.split", &[req("direction"), opt("pane"), opt("argv"), opt("mod"), opt("props"), opt("focus")], "Split a pane right/down with a terminal or mod/props. pane defaults to the caller's pane for scripts, the focused pane for keys/clicks. focus defaults to true for keys/clicks, false for scripts."),
+    cmd("pane.close", &[opt("pane"), opt("confirmed"), opt("keep_children")], "Close a pane after ending its terminal. Team roots with live descendants require confirmation; keep_children ends only the leader and preserves its subtree. Ordinary members close directly."),
+    cmd("terminal.open", &[opt("argv"), opt("folder"), opt("place"), opt("name"), opt("pane"), opt("focus")], "Start a terminal as a new tab (place tab, default) in pane's space, or right/down of pane. pane defaults to the caller's pane for scripts, the focused pane for keys/clicks. focus defaults to true for keys/clicks, false for scripts."),
+    cmd("terminal.keep", &[req("terminal"), opt("place"), opt("pane"), opt("focus")], "Give a running terminal a new tab in pane's space, or a split right/down of pane. An existing pane is returned unchanged unless focus is true. pane defaults to the caller's pane for scripts, the focused pane for keys/clicks. focus defaults to true for keys/clicks, false for scripts; background completion preserves the latest user selection."),
     cmd("terminal.park", &[req("terminal")], "Take a terminal's pane away and disable core keep; it keeps running (a sub-agent shows under its parent again)."),
     cmd("terminal.right_click", &[req("to"), opt("terminal")], "Where right-clicks in a terminal (default: the focused one) go when its program takes the mouse: \"program\" or \"menu\" (Herdr's, the default). Shift+right-click is always the menu."),
     cmd("terminal.pin", &[req("terminal"), req("pinned")], "Pin an agent to the top of the agent lists (pinned true) or unpin it (false). Pins are kept with the terminal, so every Herdr client shows them, and end with it."),
-    cmd("terminal.kill", &[req("terminal")], "End a terminal and its sub-agents. Spare branches whose first sub-agent has a pane or a herdr.space label. Core still applies parent-lifetime rules."),
+    cmd("terminal.kill", &[req("terminal"), opt("confirmed"), opt("keep_children")], "End a terminal. Team roots with live descendants require confirmed true from scripts or the team-close dialog for people. keep_children true preserves all descendants (requires core support); confirmed true with keep_children false ends the whole team, including kept/outlive members. Ordinary members close directly. Kill failures preserve panes and show a toast."),
     // What you see.
     cmd("space.select", &[opt("index"), opt("id")], "Show a space (by position or id)."),
     cmd("space.next", &[], "Show the next space."),
@@ -146,6 +146,9 @@ pub fn validate_args(c: &Command, args: &Value) -> Result<(), String> {
                 if matches!(key.as_str(), "id" | "pane" | "space" | "terminal" | "target") && !value.is_string() && !value.is_null() {
                     return Err(format!("{}: argument {key} must be a string (or null to omit it)", c.name));
                 }
+                if matches!(key.as_str(), "focus" | "confirmed" | "keep_children") && !value.is_boolean() && !value.is_null() {
+                    return Err(format!("{}: argument {key} must be a boolean (or null to omit it)", c.name));
+                }
             }
             Ok(())
         }
@@ -197,7 +200,7 @@ mod tests {
             assert!(validate_args(c, &Value::Null).is_ok());
             assert!(validate_args(c, &json!({})).is_ok());
             assert!(validate_args(c, &json!(["target"])).is_err());
-            let args: serde_json::Map<String, Value> = c.args.iter().map(|a| (a.name.into(), json!("target"))).collect();
+            let args: serde_json::Map<String, Value> = c.args.iter().map(|a| (a.name.into(), if matches!(a.name, "focus" | "confirmed" | "keep_children") { json!(false) } else { json!("target") })).collect();
             assert!(validate_args(c, &Value::Object(args)).is_ok());
         }
         let close = find("space.close").unwrap();
@@ -217,6 +220,41 @@ mod tests {
             // Null keeps its existing omitted-argument meaning for optional targets.
             for value in [Value::Null, json!("target")] {
                 assert!(validate_args(c, &json!({arg: value})).is_ok());
+            }
+        }
+    }
+
+    #[test]
+    fn agent_creation_arguments_validate_focus_and_targets() {
+        for (name, key) in [("tab.new", "space"), ("pane.split", "pane"), ("terminal.open", "pane"), ("terminal.keep", "pane")] {
+            let c = find(name).unwrap();
+            for value in [json!(42), json!(false), json!([])] {
+                assert!(validate_args(c, &json!({key: value})).is_err());
+            }
+            assert!(validate_args(c, &json!({key: "explicit-target"})).is_ok());
+        }
+        for name in ["space.new", "tab.new", "pane.split", "terminal.open", "terminal.keep"] {
+            let c = find(name).unwrap();
+            for value in [json!("false"), json!(0), json!([])] {
+                assert!(validate_args(c, &json!({"focus": value})).is_err());
+            }
+            for value in [Value::Null, json!(false), json!(true)] {
+                assert!(validate_args(c, &json!({"focus": value})).is_ok());
+            }
+        }
+    }
+
+    #[test]
+    fn team_close_options_reject_malformed_destructive_choices() {
+        for name in ["terminal.kill", "pane.close", "tab.close"] {
+            let c = find(name).unwrap();
+            for key in ["confirmed", "keep_children"] {
+                for value in [json!("true"), json!(1), json!([])] {
+                    assert!(validate_args(c, &json!({key:value})).is_err());
+                }
+                for value in [Value::Null, json!(true), json!(false)] {
+                    assert!(validate_args(c, &json!({key:value})).is_ok());
+                }
             }
         }
     }

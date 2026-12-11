@@ -8342,6 +8342,44 @@ mod tests {
     }
 
     #[gpui::test]
+    fn native_search_reveals_initial_and_next_unicode_matches_without_selecting(cx: &mut TestAppContext) {
+        let input_view = InputView::build_editor(cx, |state| state.searchable(false));
+        let mut cx = VisualTestContext::from_window(input_view.window_handle.into(), cx);
+        let input = input_view.input;
+        let text = (0..160).map(|row| {
+            if row == 20 || row == 100 { "😀 Écho 中文".to_owned() } else { format!("line {row}") }
+        }).collect::<Vec<_>>().join("\n");
+        cx.update(|window, cx| input.update(cx, |state, cx| {
+            state.set_value(text, window, cx);
+            state.set_selected_range(0..4, cx);
+            let result = state.search("écho".into(), 1, cx);
+            assert_eq!((result.count, result.index), (2, 1));
+            assert_eq!(state.selected_value().as_ref(), "line");
+        }));
+        cx.run_until_parked();
+        input.read_with(&cx, |state, _| {
+            assert!(state.visible_row_range().unwrap().contains(&100));
+            assert_eq!(state.selected_value().as_ref(), "line");
+        });
+        cx.update(|_, cx| input.update(cx, |state, cx| {
+            let result = state.search("écho".into(), 2, cx);
+            assert_eq!(result.index, 0);
+        }));
+        cx.run_until_parked();
+        input.read_with(&cx, |state, _| assert!(state.visible_row_range().unwrap().contains(&20)));
+        cx.update(|_, cx| input.update(cx, |state, cx| {
+            state.search("écho".into(), 1, cx);
+            let result = state.search("".into(), 0, cx);
+            assert_eq!((result.count, result.index), (0, -1));
+            assert!(!state.search_session().is_active());
+            assert!(state.deferred_scroll_offset.is_none());
+            assert!(state.deferred_scroll_y_f64.is_none());
+        }));
+        cx.run_until_parked();
+        input.read_with(&cx, |state, _| assert!(state.visible_row_range().unwrap().contains(&20)));
+    }
+
+    #[gpui::test]
     fn test_set_search_query_highlights_without_the_panel(cx: &mut TestAppContext) {
         let input_view = InputView::build_editor(cx, |state| state.searchable(false));
         let mut cx = VisualTestContext::from_window(input_view.window_handle.into(), cx);

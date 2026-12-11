@@ -132,6 +132,11 @@ pub trait InputExtras: Default + 'static {
         None
     }
 
+    /// Logical row flashed by a source-location request, including empty rows.
+    fn revealed_line(&self) -> Option<usize> {
+        None
+    }
+
     /// Semantic-token styles for a visible range, when an LSP supplies them.
     fn semantic_token_styles(
         &self,
@@ -247,6 +252,14 @@ pub trait InputModeKind: sealed::Sealed + Sized + 'static {
 
     /// Drops decorations and hover state when the text is replaced wholesale.
     fn reset_annotations(_state: &mut InputBaseState<Self>) {}
+
+    /// Finishes location scrolling after the visible text has been shaped.
+    fn reveal_pending_line(
+        _state: &mut InputBaseState<Self>,
+        _window: &mut Window,
+        _cx: &mut gpui::Context<InputBaseState<Self>>,
+    ) {
+    }
 
     /// Syntax context at `offset` for editing decisions.
     ///
@@ -432,6 +445,8 @@ pub struct EditorExtras {
     pub(crate) overview_ruler_decorations: DecorationCollections<OverviewRulerDecoration>,
     pub(crate) line_decorations: LineDecorationProviders,
     pub(crate) spacer_provider: Option<Rc<dyn SpacerProvider>>,
+    pub(crate) line_reveal: Option<super::search::LineReveal>,
+    pub(crate) line_reveal_revision: u64,
     pub(crate) inline_completion: InlineCompletion,
     pub(crate) context_menu_content: ContextMenuContent,
     pub(crate) hover_popover: Option<HoverPopoverState>,
@@ -450,6 +465,8 @@ impl Default for EditorExtras {
             overview_ruler_decorations: DecorationCollections::default(),
             line_decorations: LineDecorationProviders::default(),
             spacer_provider: None,
+            line_reveal: None,
+            line_reveal_revision: 0,
             inline_completion: InlineCompletion::default(),
             context_menu_content: ContextMenuContent::default(),
             hover_popover: None,

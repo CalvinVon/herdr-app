@@ -56,24 +56,28 @@ export function playSound(sound: string): null;
  * Runs a command, the same ones keys.json binds (`herdr-app commands` lists them all with their
  * arguments). Structural commands fail while their machine's layout is unavailable.
  * Mod props are stored as given, never machine-qualified. Most commands apply right after
- * the call returns; terminal.keep/park finish in the background and toast on failure.
+ * the call returns; terminal.keep/park and terminal/pane/tab closure finish in the background and toast on failure.
+ * Creation commands (space.new, tab.new, pane.split, terminal.open/keep) accept focus?: boolean.
+ * It defaults to true for this mod API/keys/clicks and false for CLI requests. false preserves
+ * the selected space/tab/pane and zoom. Async keep preserves the selection at completion.
+ * The CLI sends HC_TERMINAL_ID as caller; omitted creation targets resolve to its actual pane
+ * or nearest parent's pane, never the UI selection. Missing/invalid callers need explicit targets.
  * A rename without a name is asked for;
  * "" gives the space or tab Herdr's automatic name again. The main ones:
  * Spaces: space.new {name?, folder?, tab?, argv?, task?, machine?, focus?}, space.close {id?}, space.rename {id?, name},
  *   space.move {id, index}, space.select {index | id}, space.next, space.prev.
  * Tabs: tab.new {name?, space?, folder?, argv?, task?, focus?} (argv: an agent, task: its first message)
  *   or {name?, space?, mod, props?, focus?} (a tab whose only pane is a mod),
- *   tab.close {id?}, tab.rename {id?, name}, tab.move {id?, index | by} (by: -1 left, 1 right, wrapping), tab.select {index | id},
- *   tab.next, tab.prev.
- * New spaces and tabs take focus by default. Boolean focus: false keeps the shown
- * space, selected tab and keyboard focus; background tabs are appended in creation order.
- * With no space shown, a new space is shown even with focus: false.
- * Panes: pane.split {direction: "right" | "down", pane?}, pane.close {pane?}, pane.zoom {pane?}, pane.rename {pane?, name},
+ *   tab.close {id?, confirmed?, keep_children?}, tab.rename {id?, name}, tab.move {id?, index | by} (by: -1 left, 1 right, wrapping), tab.select {index | id},
+ *   tab.next, tab.prev. Background tabs are appended in creation order.
+ * Panes: pane.split {direction: "right" | "down", pane?, argv? | mod?, props?, focus?}, pane.close {pane?, confirmed?, keep_children?}, pane.zoom {pane?}, pane.rename {pane?, name},
  *   pane.resize {direction, pane?, px?},
  *   pane.focus {pane | terminal}, pane.go {direction}, pane.swap {pane?, direction | target}.
  *   Pane menus get target { pane, terminal }.
- * Terminals: terminal.open {argv?, folder?, place?: "tab" | "right" | "down"}, terminal.kill {terminal},
- *   terminal.keep {terminal, place?} (a running one without a pane, e.g. a sub-agent, gets one),
+ * Terminals: terminal.open {argv?, folder?, place?: "tab" | "right" | "down", name?, pane?, focus?}, terminal.kill {terminal, confirmed?, keep_children?},
+ *   terminal.keep {terminal, place?, pane?, focus?} (an existing pane is returned; false never focuses it),
+ *   pane chooses the split target, or the space for a new tab. Explicit targets take precedence.
+ *   A closed/moved split target cancels async placement; a new-tab target must remain in its space.
  *   terminal.park {terminal} (its pane goes, it keeps running; the menu's "Send back"),
  *   terminal.peek {terminal} (peek over the tab, with keep-as-tab and close),
  *   terminal.show {terminal?, pane?} (shown in the pane for now, in place of its own), terminal.copy, terminal.paste,
@@ -85,6 +89,11 @@ export function playSound(sound: string): null;
  *   terminal.clear_selection {terminal?}. No default keys or built-in copy mode.
  *   terminal.select_all {terminal?} (whole screen and scrollback, or only the alternate screen; Cmd+A on macOS).
  *   terminal.right_click {to: "program" | "menu", terminal?} (right-clicks to a program that takes the mouse; Shift: the menu).
+ *   A team leader is a terminal with no live parent and live descendants; closing it opens the team-close dialog.
+ *   Scripts must pass confirmed: true. keep_children: true ends only the leader and preserves its whole subtree. Both team choices require core support.
+ *   confirmed: true with keep_children: false (default) ends every descendant, including kept/outlive members in other tabs. Ordinary members close directly.
+ *   tab.close targets the whole specified tab; true preserves descendant panes even in that tab and closes independent terminals.
+ *   Panes are removed only when the terminal is confirmed finished or absent. Failed/unsupported kills or live replies keep the pane and show a toast.
  *   terminal.scroll {lines | pages | to: "top" | "bottom", terminal?} (Herdr's view of the history: negative goes up; pages may be fractional).
  * Agents: agent.next, agent.prev, agent.select {index} (1 = first), agent.focus {terminal} (sub-agents too).
  * Layout (the shown layout's nodes by id): layout.toggle|show|hide {id}, layout.resize {id, px | weight},
@@ -457,6 +466,11 @@ export interface OverlaySpec {
    *  else centered; as big as its content unless width/height. It doesn't take the keyboard
    *  when it opens (a mod may focus itself). A layout switch closes windows. */
   kind?: "dialog" | "popup" | "window";
+  /** With `kind: "window"` and `layout`: only this block's bounds start a drag. Use the block's
+   *  explicit id from `layout`, without Herdr's overlay prefix. A missing or hidden block disables
+   *  dragging. Controls may still stop mouse down; content keeps text selection. Omit for any
+   *  unhandled press to drag. Ignored for other kinds and single-mod overlays. */
+  drag_handle?: string;
   /** A dialog a click beside it doesn't close (Esc and its own buttons still do). */
   modal?: boolean;
   /** "none": no border, rounded corners, shadow or background around it; the mod draws its own. */

@@ -1,6 +1,6 @@
 //! Windows: overlays a mod opens with `kind: "window"`. They stay until
-//! closed, move where they're dropped (a press anywhere the mod doesn't keep
-//! for itself drags), and the one pressed last is on top. With a `key` a
+//! closed, move where they're dropped (by `drag_handle`, else any press the mod
+//! doesn't keep for itself), and the one pressed last is on top. With a `key` a
 //! window remembers its spot, and opening that key again replaces it; with
 //! `keep` it also reopens on the next start, in the layout that opened it.
 //! A layout switch closes them (they belong to their layout, like its mods).
@@ -120,8 +120,9 @@ impl AppWindow {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                    cx.stop_propagation();
-                    this.window_press(&press, ev.position, cx);
+                    if this.window_press(&press, ev.position, cx) {
+                        cx.stop_propagation();
+                    }
                 }),
             );
         div().absolute().left(x).top(y).when(measured.is_none(), |d| d.opacity(0.0)).child(body).into_any_element()
@@ -136,18 +137,26 @@ impl AppWindow {
         }
     }
 
-    fn window_press(&mut self, id: &str, at: Point<Pixels>, cx: &mut Context<Self>) {
-        // A terminal in the window keeps its presses (selecting text).
-        let on_terminal = self.overlays.iter().find(|o| o.id == id).and_then(|o| o.layout.as_ref()).is_some_and(|l| {
-            let bounds = self.bounds.borrow();
-            l.visible_blocks().iter().any(|n| matches!(n.content(), Some(Content::Terminal { .. })) && bounds.get(&n.id).is_some_and(|b| b.contains(&at)))
-        });
-        if on_terminal {
-            return;
+    /// Whether the overlay keeps this press (including its terminal's selection).
+    fn window_press(&mut self, id: &str, at: Point<Pixels>, cx: &mut Context<Self>) -> bool {
+        let Some(o) = self.overlays.iter().find(|o| o.id == id) else { return false };
+        let bounds = self.bounds.borrow();
+        let blocks = o.layout.as_ref().map(Node::visible_blocks).unwrap_or_default();
+        if let Some(handle) = &o.drag_handle
+            && !(blocks.iter().any(|n| &n.id == handle) && bounds.get(handle).is_some_and(|b| b.contains(&at)))
+        {
+            // Content presses must reach TextSelectionLayer's bubble handler.
+            return false;
         }
-        let Some(b) = self.bounds.borrow().get(&format!("overlay:{id}")).copied() else { return };
+        // A terminal in the window keeps its presses (selecting text).
+        if blocks.iter().any(|n| matches!(n.content(), Some(Content::Terminal { .. })) && bounds.get(&n.id).is_some_and(|b| b.contains(&at)))
+        {
+            return true;
+        }
+        let Some(b) = bounds.get(&o.slot) else { return false };
         self.win_drag = Some(WinDrag { id: id.to_owned(), grab: at - b.origin, down: at, pointer: at, moving: false });
         cx.notify();
+        true
     }
 
     fn window_move(&mut self, at: Point<Pixels>, pressed: bool, cx: &mut Context<Self>) {

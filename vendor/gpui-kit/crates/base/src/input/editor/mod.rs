@@ -135,6 +135,15 @@ impl InputModeKind for EditorMode {
         state.extras.range_decorations.clear();
         state.extras.gutter_decorations.clear();
         state.extras.overview_ruler_decorations.clear();
+        state.extras.line_reveal = None;
+    }
+
+    fn reveal_pending_line(
+        state: &mut InputBaseState<Self>,
+        window: &mut Window,
+        cx: &mut gpui::Context<InputBaseState<Self>>,
+    ) {
+        state.reveal_pending_line(window, cx);
     }
 
     fn editing_syntax_context(state: &InputBaseState<Self>, offset: usize) -> super::SyntaxContext {
@@ -159,6 +168,7 @@ impl InputModeKind for EditorMode {
             .extras
             .overview_ruler_decorations
             .adjust_for_edit(range, new_len);
+        state.extras.line_reveal = None;
     }
 
     fn refresh_language_features(
@@ -408,6 +418,10 @@ impl crate::input::InputExtras for super::EditorExtras {
 
     fn spacer_provider(&self) -> Option<std::rc::Rc<dyn super::SpacerProvider>> {
         self.spacer_provider.clone()
+    }
+
+    fn revealed_line(&self) -> Option<usize> {
+        self.line_reveal.as_ref().map(|reveal| reveal.row)
     }
 
     fn semantic_token_styles(

@@ -1275,6 +1275,10 @@ const CONTEXT_AND_VIEW: &str = r#"  /**
    * and pre-existing native handles explicitly released by update.
    */
   export interface Entity {
+    /** Mount a cached native subtree. Call during render, with explicit non-auto
+     * width and height on the returned builder (percentages need a sized parent).
+     * Plain ancestor elements still rebuild; clean cached siblings can be reused. */
+    cached(): Element;
     set_props(props?: import("gpui-shell").Props): void;
     release(): boolean;
   }
@@ -2508,7 +2512,28 @@ const BASE: &str = r#"  /** A row. */
      */
     raw_html(value?: boolean): this;
   }
+  /** Literal Unicode case-insensitive search; offsets stay entirely native. */
+  export interface SearchResult {
+    query: string;
+    count: number;
+    /** Zero-based occurrence, or -1 without matches. */
+    index: number;
+    /** Markdown's current source is still being parsed; count is zero until it lands. */
+    pending: boolean;
+  }
+  /** Retained Markdown content, selection, search highlights and scroll position. */
+  export interface TextViewState {
+    set_text(markdown: string): void;
+    /** Reveal a wrapping occurrence without changing focus/selection. Empty query clears.
+     * Call from init or events, not render. Repeating the same request is a no-op. */
+    search(query: string, index?: number): SearchResult;
+    /** Also fires when background parsing updates the search result after set_text. */
+    on(event: "search", handler: (result: SearchResult, cx: Context) => void): boolean;
+    release(): boolean;
+  }
+  export const TextViewState: { markdown(markdown: string): TextViewState };
   export const TextView: {
+    "new"(state: TextViewState): TextViewElement;
     html(id: string, html: string): TextViewElement;
     markdown(id: string, markdown: string): TextViewElement;
   };
@@ -3295,6 +3320,15 @@ const BASE: &str = r#"  /** A row. */
     set_selected_range(range: InputRange): void;
     /** Replaces the selection with `text`, as typing would (one undo step). */
     replace(text: string): void;
+    /** Literal Unicode case-insensitive search. Reveal a wrapping occurrence without
+     * changing selection/focus. Empty query clears. Call from init/events, not render.
+     * Synchronous; call again after change events to refresh a custom count label. */
+    search(query: string, index?: number): SearchResult;
+    /** Reveals a 1-based line and Unicode-scalar column (default 1), unfolding it and
+     * flashing the whole line for 1200 ms. Requires finite positive integers; values
+     * past the file/line clamp to the last line/end position. Repeating refreshes the
+     * flash. Preserves focus, selection, content, and search. Call from init/events. */
+    reveal_line(line: number, column?: number): void;
     on(event: "change" | "submit" | "focus" | "blur" | "paste_other", handler: (event: InputEvent, cx: Context) => void): boolean;
     /** Changes the indent once the file's style is known. `hard_tabs` defaults to false. */
     set_tab_size(tab_size: number, hard_tabs?: boolean): void;

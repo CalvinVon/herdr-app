@@ -2,6 +2,32 @@
 
 Herdr is a desktop app for terminals and coding agents. Keep work in spaces, see which agents need you, and leave terminals running when you close the window.
 
+## Personal Office / agent-columns build
+
+This fork's default branch, `custom/personal-layout`, preserves the native extensions used by [Herdr Layout Company](https://github.com/CalvinVon/herdr-layout-company). It is based on upstream **v0.1.21** (`4e6c8b3`), with cached native views, Markdown/editor search and source-line navigation, floating-panel drag handles, background agent placement, and Team close controls. The upstream `master` branch and official downloads do not contain this complete customization.
+
+To reproduce the interface, install both this native build and the companion layouts/mods. The three sidebar views (`目录 / Team / 默认`) are implemented in the layout repository. Personal sessions, gateway credentials, project bindings and usage data are not included; Magpie requires your own local gateway.
+
+### macOS setup
+
+Install the Xcode Command Line Tools, Rust 1.95.0 or newer, and Zig 0.16.0, with `cargo` and `zig` on PATH. Clone the submodule as well:
+
+```sh
+git clone --recurse-submodules --branch custom/personal-layout https://github.com/CalvinVon/herdr-app.git herdr-app-src
+git clone https://github.com/CalvinVon/herdr-layout-company.git
+cd herdr-app-src
+cargo build --locked
+bash scripts/install-macos
+cd ../herdr-layout-company
+python3 scripts/install.py
+```
+
+The app installer creates a release build in `~/Applications/Herdr.app` and updates `~/.local/bin/herdr-app`. Quit the old app yourself and open that exact app bundle; an older `/Applications/Herdr.app` is a separate installation. The companion installer installs both themes, personal mods/layouts and key bindings. Build-from-source apps do not auto-update over the native extensions.
+
+Full Team close behavior additionally requires the companion [Core v0.1.22 patch](https://github.com/CalvinVon/herdr-layout-company/blob/main/docs/herdr-core-v0.1.22-team-close.patch). Build that Core as described in the layout repository before using the Team close controls; an unpatched Core cannot preserve members when closing a leader.
+
+The upstream documentation below remains available for reference. Its official-release installation commands do not install this customized build.
+
 ## Install
 
 ### Linux and macOS

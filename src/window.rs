@@ -11,6 +11,7 @@ mod movable;
 mod pane_drag;
 mod pane_size;
 mod titlebar;
+mod team_close;
 
 use crate::layout::{Axis, Background as Paint, Content, Divider, Fit, HeaderContent, Kind, Line, Node, PaneFrame, Size as Span};
 use crate::model::{self, Tab, Model};
@@ -345,7 +346,7 @@ struct Term {
 }
 
 enum TerminalChange {
-    Keep { space: String, tab: String, pane: String, name: String, target: Option<String>, axis: Axis },
+    Keep { space: String, tab: String, pane: String, name: String, target: String, axis: Option<Axis>, focus: bool },
     Park,
 }
 
@@ -417,6 +418,8 @@ struct Overlay {
     /// A window: where its top left is (None: centered) and its name (`key`).
     place: Option<Point<Pixels>>,
     key: Option<String>,
+    /// A layout window's drag block, using its overlay-prefixed bounds id.
+    drag_handle: Option<String>,
     /// The app's own screen (a `frame-` mod: What's new, the welcome): only
     /// its own close ends it, never a layout switch.
     frame: bool,
@@ -2466,6 +2469,8 @@ impl AppWindow {
             (id.clone(), (self.folders.get(id).map(|f| f.dir.clone()), link.clone()))
         }).collect();
         let native = click.native.clone();
+        let file_location = click.file_location.clone();
+        let local = !address.contains('/');
         let id = mods::new_overlay_id();
         let task_id = id.clone();
         let task = cx.spawn_in(window, async move |this, cx| {
@@ -2488,7 +2493,26 @@ impl AppWindow {
                 match result {
                     Ok(false) => {
                         if let Some(target) = native {
-                            crate::links::open(&target);
+                            let supports_files = local
+                                && this.owned_mods().get("files").is_some_and(|m| m.name == "files-markdown")
+                                && this.chrome.walk().iter().any(|n| n.id == "panel")
+                                && this.chrome.walk().iter().any(|n| n.id == "panel-body");
+                            if let Some(mut location) = supports_files.then(|| crate::links::preview_file(&target)).flatten() {
+                                if let Some(source) = &file_location {
+                                    location.line = source.line;
+                                    location.column = source.column;
+                                }
+                                if mods::shared("project-tabs.panel-mode").as_ref().and_then(Value::as_str) != Some("floating") {
+                                    this.run("layout.select", json!({"stack":"panel-body","child":"files"}), window, cx);
+                                    this.run("layout.show", json!({"id":"panel"}), window, cx);
+                                }
+                                let request = if location.line.is_some() {
+                                    json!({"path":location.path.to_string_lossy(),"line":location.line,"column":location.column})
+                                } else { json!(location.path.to_string_lossy()) };
+                                mods::set_shared("files-markdown.open".into(), request);
+                            } else {
+                                crate::links::open(&target);
+                            }
                         }
                     }
                     Ok(true) => {}
@@ -2919,9 +2943,8 @@ impl AppWindow {
 
     /// A space with its first tab and terminal, shown at once unless focus is false.
     /// `machine`: another machine (`hc machine ls`). Without `folder`, it starts in the
-    /// focused pane's folder when that pane is on the same machine, else in that machine's home.
-    fn new_space(&mut self, name: &str, folder: Option<String>, ctx_name: Option<&str>, argv: Option<Vec<String>>, task: Option<&str>, machine: Option<String>, focus: bool, window: &Window) -> Result<Value, String> {
-        let follow = folder.is_none();
+    /// caller's folder on the same machine, else the focused pane's folder or machine's home.
+    fn new_space(&mut self, name: &str, folder: Option<String>, follow: bool, ctx_name: Option<&str>, argv: Option<Vec<String>>, task: Option<&str>, machine: Option<String>, focus: bool, window: &Window) -> Result<Value, String> {
         let on = machine.as_deref();
         // The focused pane's folder only means something on its own machine.
         let here = || self.model.focused_pane().and_then(|p| self.model.address_of(&p))
@@ -2941,12 +2964,11 @@ impl AppWindow {
     }
 
     /// A tab in a space (default: the shown one), shown at once unless focus is false.
-    fn new_tab(&mut self, space: Option<String>, name: &str, folder: Option<String>, argv: Option<Vec<String>>, task: Option<&str>, focus: bool, window: &Window) -> Result<Value, String> {
+    fn new_tab(&mut self, space: Option<String>, name: &str, folder: Option<String>, follow: bool, argv: Option<Vec<String>>, task: Option<&str>, focus: bool, window: &Window) -> Result<Value, String> {
         let space = space.or_else(|| self.model.active_space().map(|p| p.id.clone())).ok_or("no space yet: make one first (space.new)")?;
         if self.model.space(&space).is_none() {
             return Err(format!("no space {space:?}"));
         }
-        let follow = folder.is_none();
         let folder = folder.unwrap_or_else(|| self.folder_for(&space));
         let on = self.machine_of(&space);
         let (ctx, pane) = (self.model.fresh_id_on("tb", on.as_deref()), self.model.fresh_id_on("p", on.as_deref()));
@@ -2982,7 +3004,7 @@ impl AppWindow {
         Ok(json!({ "space": space, "tab": ctx, "pane": pane }))
     }
 
-    fn split(&mut self, pane: Option<String>, axis: Axis, argv: Option<Vec<String>>, folder: Option<String>, window: &Window) -> Result<Value, String> {
+    fn split(&mut self, pane: Option<String>, axis: Axis, argv: Option<Vec<String>>, folder: Option<String>, focus: bool, window: &Window) -> Result<Value, String> {
         let target = pane.or_else(|| self.model.focused_pane()).ok_or("no pane to split")?;
         let (Some(p), Some(c)) = (self.model.space_of(&target), self.model.tab_of(&target)) else { return Err(format!("no pane {target:?}")) };
         let (space, ctx, fallback) = (p.id.clone(), c.id.clone(), p.folder.clone());
@@ -2997,12 +3019,13 @@ impl AppWindow {
         let size = self.model.active_tab().filter(|tab| tab.id == ctx)
             .and_then(|_| self.initial_size(&root, &new, window));
         let (addr, _) = self.spawn(argv, cwd, follow, &space, &ctx, on.as_deref(), size, window)?;
-        self.model.split(&target, axis, &new, &addr);
+        self.model.split(&target, axis, &new, &addr, focus);
+        if focus { self.model.focus_pane(&new); }
         Ok(json!({ "pane": new, "terminal": addr }))
     }
 
     /// A mod as a pane beside the target (a viewer next to the shell).
-    fn split_mod(&mut self, pane: Option<String>, axis: Axis, name: String, props: Value) -> Result<Value, String> {
+    fn split_mod(&mut self, pane: Option<String>, axis: Axis, name: String, props: Value, focus: bool) -> Result<Value, String> {
         let target = pane.or_else(|| self.model.focused_pane()).ok_or("no pane to split")?;
         if self.model.tab_of(&target).is_none() {
             return Err(format!("no pane {target:?}"));
@@ -3013,7 +3036,8 @@ impl AppWindow {
         let machine = self.model.space_of(&target).and_then(|s| s.machine.clone());
         self.require_document(machine.as_deref())?;
         let new = self.model.fresh_id_on("p", machine.as_deref());
-        self.model.split_with(&target, axis, Node::block(new.clone(), Content::Mod { name, props }));
+        self.model.split_with(&target, axis, Node::block(new.clone(), Content::Mod { name, props }), focus);
+        if focus { self.model.focus_pane(&new); }
         Ok(json!({ "pane": new }))
     }
 
@@ -3066,31 +3090,32 @@ impl AppWindow {
         born.get(addr).is_some_and(|t| t.elapsed() < Duration::from_secs(5))
     }
 
-    /// Gives a running terminal without a pane (a sub-agent, say) one in the
-    /// shown space and focuses it; already in a pane: focuses that.
-    fn keep_terminal(&mut self, addr: &str, place: &str, window: &mut Window, cx: &mut Context<Self>) -> Result<Value, String> {
+    /// Gives a running terminal a pane at the requested destination.
+    fn keep_terminal(&mut self, addr: &str, place: &str, pane: Option<String>, focus: bool, window: &mut Window, cx: &mut Context<Self>) -> Result<Value, String> {
         if let Some(p) = self.model.pane_of(addr) {
-            self.model.focus_pane(&p);
+            if focus { self.model.focus_pane(&p); }
             return Ok(json!({ "pane": p }));
         }
         if !self.live.contains_key(addr) { return Err(format!("no running terminal {addr:?}")); }
         if self.changing_terminals.contains(addr) { return Err("This terminal already has a pane change in progress.".into()); }
-        let space = self.model.active_space().map(|p| p.id.clone()).ok_or("no space to keep it in")?;
+        let pane = pane.or_else(|| self.model.focused_pane()).ok_or("no pane to keep it beside")?;
+        let space = self.model.space_of(&pane).map(|p| p.id.clone()).ok_or_else(|| format!("no pane {pane:?}"))?;
         let machine = self.machine_of(&space);
         if addr.split_once('/').map(|(m, _)| m) != machine.as_deref() {
             return Err("A terminal's pane must stay on its own machine.".into());
         }
         self.require_document(machine.as_deref())?;
-        let target = matches!(place, "right" | "down").then(|| self.model.focused_pane()).flatten();
-        let ctx = target.as_deref().and_then(|p| self.model.tab_of(p)).map(|t| t.id.clone())
+        let target = pane;
+        let axis = match place { "right" => Some(Axis::Row), "down" => Some(Axis::Column), _ => None };
+        let ctx = axis.and_then(|_| self.model.tab_of(&target)).map(|t| t.id.clone())
             .unwrap_or_else(|| self.model.fresh_id_on("tb", machine.as_deref()));
         let pane = self.model.fresh_id_on("p", machine.as_deref());
         let name = self.live.get(addr).and_then(|r| r["name"].as_str()).filter(|s| !s.is_empty()).map(str::to_owned)
             .or_else(|| self.model.agents.get(addr).and_then(|a| a.app.as_deref()).map(crate::programs::name)).unwrap_or_else(|| addr.to_owned());
-        let (address, place) = (addr.to_owned(), place.to_owned());
+        let address = addr.to_owned();
         let reply = json!({"pending":true,"terminal":addr,"pane":pane,"tab":ctx});
         self.start_terminal_change(address, TerminalChange::Keep {
-            space, tab: ctx, pane, name, target, axis: if place == "right" { Axis::Row } else { Axis::Column },
+            space, tab: ctx, pane, name, target, axis, focus,
         }, window, cx);
         Ok(reply)
     }
@@ -3144,24 +3169,25 @@ impl AppWindow {
             return;
         }
         match change {
-            TerminalChange::Keep { space, tab, pane, name, target, axis } => {
+            TerminalChange::Keep { space, tab, pane, name, target, axis, focus } => {
                 if !self.live.contains_key(&address) { return; }
-                if self.model.space(&space).is_none() {
-                    if let Err(error) = self.park_terminal(&address, window, cx) {
-                        tracing::error!("cannot undo pane placement into closed space: {error}");
-                    }
+                if self.model.space(&space).is_none()
+                    || self.model.space_of(&target).is_none_or(|s| s.id != space)
+                    || !self.model.tab_of(&target).and_then(|t| t.root.find(&target)).is_some_and(Node::is_pane)
+                    || (axis.is_some() && self.model.tab_of(&target).is_none_or(|t| t.id != tab))
+                {
+                    // Undo core labels even if the destination's layout became unavailable.
+                    self.start_terminal_change(address, TerminalChange::Park, window, cx);
                     return;
                 }
                 if self.model.pane_of(&address).is_none() {
-                    let destination = target.filter(|p| self.model.tab_of(p).is_some_and(|t| t.id == tab))
-                        .or_else(|| self.model.tab(&tab).and_then(|t| t.root.panes().first().map(|p| p.id.clone())));
-                    if let Some(target) = destination {
-                        self.model.split(&target, axis, &pane, &address);
+                    if let Some(axis) = axis {
+                        self.model.split(&target, axis, &pane, &address, focus);
                     } else {
-                        self.model.add_tab(&space, Tab::new(&tab, &name, &pane, &address));
+                        self.add_new_tab(&space, Tab::new(&tab, &name, &pane, &address), focus);
                     }
                 }
-                if let Some(pane) = self.model.pane_of(&address) { self.model.focus_pane(&pane); }
+                if focus && let Some(pane) = self.model.pane_of(&address) { self.model.focus_pane(&pane); }
             }
             TerminalChange::Park => {
                 if let Some(pane) = self.model.pane_of(&address) { self.model.remove_pane(&pane); }
@@ -3173,40 +3199,6 @@ impl AppWindow {
         }
     }
 
-    /// An explicit terminal.kill follows sub-agents until it reaches one placed in the window.
-    fn kill_tree(&mut self, address: &str, cx: &mut Context<Self>) {
-        let doomed = kill_targets(vec![address.to_owned()], &self.model, &self.live, |_| true);
-        self.kill(doomed, cx);
-    }
-
-    fn close_terminals(&mut self, addresses: Vec<String>, cx: &mut Context<Self>) {
-        let legacy = |address: &str| legacy_terminal_core(address, &self.core.hello, &self.documents);
-        let doomed = kill_targets(addresses, &self.model, &self.live, legacy);
-        self.kill(doomed, cx);
-    }
-
-    fn kill(&mut self, addresses: Vec<String>, cx: &mut Context<Self>) {
-        self.closing_terminals.extend(addresses.iter().cloned().map(|a| (a, false)));
-        // Off the UI thread: a kill waits for the program to go, and for slow machines.
-        let core = self.core.clone();
-        cx.spawn(async move |this, cx| {
-            for address in addresses {
-                let core = core.clone();
-                let addr = address.clone();
-                let result = cx.background_executor().spawn(async move {
-                    core.call("terminal.kill", json!({ "terminal": addr }))
-                }).await;
-                let _ = this.update(cx, |this, _| {
-                    if result.is_ok() && this.live.contains_key(&address) {
-                        // The live snapshot may still predate the kill's reply.
-                        this.closing_terminals.insert(address, true);
-                    } else {
-                        this.closing_terminals.remove(&address);
-                    }
-                });
-            }
-        }).detach();
-    }
 
     // ---- commands ----------------------------------------------------------
 
@@ -3246,13 +3238,6 @@ impl AppWindow {
         Self::arg(args, k).map(str::to_owned)
     }
 
-    /// Whether a new space or tab is shown: `focus`, true when omitted; None when it isn't a boolean.
-    fn focus(args: &Value) -> Option<bool> {
-        match args.get("focus") {
-            None | Some(Value::Null) => Some(true),
-            Some(v) => v.as_bool(),
-        }
-    }
 
     fn answer(&mut self, r: Result<Value, String>) {
         if let Err(e) = &r {
@@ -3269,7 +3254,7 @@ impl AppWindow {
     /// name is asked for.
     fn run(&mut self, name: &str, args: Value, window: &mut Window, cx: &mut Context<Self>) {
         // A click or key has nobody to read the reply: show why it failed.
-        if let Some(error) = self.run_as(name, args, true, window, cx).get("error").and_then(Value::as_str) {
+        if let Some(error) = self.run_as(name, args, true, None, window, cx).get("error").and_then(Value::as_str) {
             self.command_error(name, error, window, cx);
         }
     }
@@ -3281,7 +3266,7 @@ impl AppWindow {
 
     /// Runs a command and says what it made or why not. Scripts and agents
     /// (`person: false`) never get a dialog: a missing argument is an error.
-    fn run_as(&mut self, name: &str, mut args: Value, person: bool, window: &mut Window, cx: &mut Context<Self>) -> Value {
+    fn run_as(&mut self, name: &str, mut args: Value, person: bool, caller: Option<&str>, window: &mut Window, cx: &mut Context<Self>) -> Value {
         // A mod someone edited under 0.1.0 still says project.* / context.*.
         let current = crate::keys::current(name);
         let name = current.as_str();
@@ -3300,7 +3285,7 @@ impl AppWindow {
                 s.extend(extra.clone());
             }
             args = short;
-            return self.run_as(n, args, person, window, cx);
+            return self.run_as(n, args, person, caller, window, cx);
         }
         let Some(command) = crate::commands::find(name) else {
             // `<mod>.<command>` goes to that mod's nextCommand().
@@ -3315,6 +3300,49 @@ impl AppWindow {
         if let Err(error) = crate::commands::validate_args(command, &args) {
             return json!({ "error": error });
         }
+        let follow_folder = Self::arg(&args, "folder").is_none();
+        if !person {
+            let caller_pane = || {
+                let mut address = caller?;
+                for _ in 0..32 {
+                    if let Some(pane) = self.model.pane_of(address) { return Some(pane); }
+                    address = self.live.get(address)?.get("parent")?.as_str()?;
+                }
+                None
+            };
+            let key = match name {
+                "tab.new" if Self::arg(&args, "space").is_none() => Some("space"),
+                "pane.split" | "terminal.open" if Self::arg(&args, "pane").is_none() => Some("pane"),
+                "terminal.keep" if Self::arg(&args, "pane").is_none()
+                    && Self::arg(&args, "terminal").and_then(|a| self.model.pane_of(a)).is_none() => Some("pane"),
+                _ => None,
+            };
+            if let Some(key) = key {
+                let Some(pane) = caller_pane() else {
+                    return json!({"error": format!("{name}: caller has no pane; pass an explicit {key}")});
+                };
+                if !args.is_object() { args = json!({}); }
+                if name == "tab.new" {
+                    args["space"] = json!(self.model.space_of(&pane).map(|s| &s.id));
+                    if Self::arg(&args, "folder").is_none() {
+                        args["folder"] = json!(self.model.address_of(&pane).and_then(|a| self.cwds.get(&a).cloned())
+                            .or_else(|| self.model.space_of(&pane).map(|s| s.folder.clone())));
+                    }
+                } else { args["pane"] = json!(pane); }
+            } else if name == "space.new" && Self::arg(&args, "folder").is_none() {
+                let on = Self::arg(&args, "machine").filter(|m| !m.is_empty());
+                let folder = caller_pane().and_then(|p| self.model.address_of(&p))
+                    .filter(|a| a.split_once('/').map(|(m, _)| m) == on)
+                    .and_then(|a| self.cwds.get(&a).cloned())
+                    .unwrap_or_else(|| if on.is_some() { String::new() } else { home() });
+                if !args.is_object() { args = json!({}); }
+                args["folder"] = json!(folder);
+            }
+        }
+        if matches!(name, "pane.split" | "terminal.open" | "terminal.keep")
+            && let Some(pane) = Self::arg(&args, "pane")
+            && !self.model.tab_of(pane).and_then(|t| t.root.find(pane)).is_some_and(Node::is_pane)
+        { return json!({"error": format!("no pane {pane:?}")}); }
         // pane.go from a mod block starts at the block, not at the terminal block focused before it.
         if terminal_block(self.shown_chrome(), self.focused_pane.as_deref()).is_some()
             && needs_model_pane(name, &args)
@@ -3337,7 +3365,9 @@ impl AppWindow {
             if !args.is_object() { args = json!({}); }
             args["machine"] = json!(machine);
         }
-        if matches!(name, "space.new" | "space.close" | "space.rename" | "space.move" | "tab.new" | "tab.close" | "tab.rename" | "tab.move" | "pane.split" | "pane.close" | "pane.swap" | "pane.rename" | "pane.resize" | "terminal.keep" | "terminal.park") {
+        if matches!(name, "space.new" | "space.close" | "space.rename" | "space.move" | "tab.new" | "tab.close" | "tab.rename" | "tab.move" | "pane.split" | "pane.close" | "pane.swap" | "pane.rename" | "pane.resize" | "terminal.keep" | "terminal.park")
+            && !(name == "terminal.keep" && Self::arg(&args, "terminal").and_then(|a| self.model.pane_of(a)).is_some())
+        {
             let node = ["id", "space", "pane"].into_iter().find_map(|k| Self::arg(&args, k));
             let target = node.and_then(|id| self.model.space(id).or_else(|| self.model.space_of(id))).or_else(|| self.model.active_space());
             let machine = if name == "space.new" { Self::arg(&args, "machine") }
@@ -3350,7 +3380,7 @@ impl AppWindow {
             && let Err(error) = self.require_document(space.machine.as_deref())
         { return json!({"error":error}); }
         self.reply = None;
-        self.dispatch(name, &args, person, window, cx);
+        self.dispatch(name, &args, person, follow_folder, window, cx);
         self.flush_documents(false, window, cx);
         self.reply.take().unwrap_or_else(|| json!({ "ok": true }))
     }
@@ -3391,14 +3421,14 @@ impl AppWindow {
         self.open_overlay("rename".into(), spec, window, cx);
     }
 
-    fn dispatch(&mut self, name: &str, a: &Value, person: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn dispatch(&mut self, name: &str, a: &Value, person: bool, follow_folder: bool, window: &mut Window, cx: &mut Context<Self>) {
         let active_ctx = self.model.active_tab().map(|c| c.id.clone());
+        let focus = a.get("focus").and_then(Value::as_bool).unwrap_or(person);
         match name {
             // ---- spaces
             "space.new" => {
-                let Some(focus) = Self::focus(a) else { return self.fail("space.new focus is true or false") };
                 let name = Self::arg(a, "name").unwrap_or_default();
-                let r = self.new_space(name, Self::owned(a, "folder"), Self::arg(a, "tab"), Self::argv(a), Self::arg(a, "task"), Self::owned(a, "machine").filter(|m| !m.is_empty()), focus, window);
+                let r = self.new_space(name, Self::owned(a, "folder"), follow_folder, Self::arg(a, "tab"), Self::argv(a), Self::arg(a, "task"), Self::owned(a, "machine").filter(|m| !m.is_empty()), focus, window);
                 self.answer(r);
             }
             "space.close" => {
@@ -3413,8 +3443,9 @@ impl AppWindow {
                     self.confirm("Close space?", &detail, "space.close", json!({ "id": id, "confirmed": true }), window, cx);
                     return;
                 }
-                let addrs = self.model.remove_space(&id);
-                self.close_terminals(addrs, cx);
+                let addresses = p.tabs.iter().flat_map(|tab| model::addresses(&tab.root)).collect();
+                let mod_panes = p.tabs.iter().flat_map(|tab| tab.root.panes()).filter(|pane| pane.terminal().is_none()).map(|pane| pane.id.clone()).collect();
+                self.close_terminals(addresses, false, false, false, mod_panes, window, cx);
             }
             "space.rename" => {
                 let Some(id) = Self::owned(a, "id").or_else(|| self.model.active.clone()) else { return self.fail("no space to rename") };
@@ -3445,29 +3476,25 @@ impl AppWindow {
             }
             // ---- tabs
             "tab.new" => {
-                let Some(focus) = Self::focus(a) else { return self.fail("tab.new focus is true or false") };
                 let name = Self::arg(a, "name").unwrap_or_default();
                 let r = match Self::owned(a, "mod") {
                     Some(m) => self.new_mod_tab(Self::owned(a, "space"), name, m, a.get("props").cloned().unwrap_or(Value::Null), focus),
                     // A person's new tab with no space open starts one, as space.new does.
                     None if person && a.get("space").is_none() && self.model.active_space().is_none() => {
-                        self.new_space("", Self::owned(a, "folder"), Some(name), Self::argv(a), Self::arg(a, "task"), None, focus, window)
+                        self.new_space("", Self::owned(a, "folder"), follow_folder, Some(name), Self::argv(a), Self::arg(a, "task"), None, focus, window)
                     }
-                    None => self.new_tab(Self::owned(a, "space"), name, Self::owned(a, "folder"), Self::argv(a), Self::arg(a, "task"), focus, window),
+                    None => self.new_tab(Self::owned(a, "space"), name, Self::owned(a, "folder"), follow_folder, Self::argv(a), Self::arg(a, "task"), focus, window),
                 };
                 self.answer(r);
             }
             "tab.close" => {
                 let Some(id) = Self::owned(a, "id").or(active_ctx) else { return self.fail("no tab to close") };
-                let Some(p) = self.model.space_of(&id) else { return self.fail(format!("no tab {id:?}")) };
-                // The last tab takes its space with it: ask like closing the space.
-                if p.tabs.len() == 1 {
-                    let mut args = json!({ "id": p.id });
-                    args["confirmed"] = a.get("confirmed").cloned().unwrap_or(Value::Null);
-                    return self.dispatch("space.close", &args, person, window, cx);
-                }
-                let (addrs, _) = self.model.remove_tab(&id);
-                self.close_terminals(addrs, cx);
+                let Some(tab) = self.model.tab(&id) else { return self.fail(format!("no tab {id:?}")) };
+                let addresses = model::addresses(&tab.root);
+                let command_tab = (tab.root.panes().len() > 1).then_some(id.as_str());
+                let mod_panes = tab.root.panes().into_iter().filter(|p| p.terminal().is_none()).map(|p| p.id.clone()).collect();
+                if self.confirm_team_close(&addresses, a, person, command_tab, window, cx) { return; }
+                self.close_terminals(addresses, a.get("keep_children").and_then(Value::as_bool).unwrap_or(false), a.get("confirmed").and_then(Value::as_bool).unwrap_or(false), false, mod_panes, window, cx);
             }
             "tab.rename" => {
                 let Some(id) = Self::owned(a, "id").or(active_ctx) else { return self.fail("no tab to rename") };
@@ -3530,8 +3557,8 @@ impl AppWindow {
                     other => return self.fail(format!("pane.split direction is \"right\" or \"down\", not {other:?}")),
                 };
                 let r = match Self::owned(a, "mod") {
-                    Some(name) => self.split_mod(Self::owned(a, "pane"), axis, name, a.get("props").cloned().unwrap_or(Value::Null)),
-                    None => self.split(Self::owned(a, "pane"), axis, Self::argv(a), None, window),
+                    Some(name) => self.split_mod(Self::owned(a, "pane"), axis, name, a.get("props").cloned().unwrap_or(Value::Null), focus),
+                    None => self.split(Self::owned(a, "pane"), axis, Self::argv(a), None, focus, window),
                 };
                 self.answer(r);
             }
@@ -3541,13 +3568,13 @@ impl AppWindow {
                 if c.root.find(&pane).is_some_and(|n| !n.closable()) {
                     return;
                 }
-                if c.root.panes().len() == 1 {
-                    let id = c.id.clone();
-                    return self.dispatch("tab.close", &json!({ "id": id }), person, window, cx);
+                if let Some(address) = self.model.address_of(&pane) {
+                    let addresses = vec![address];
+                    if self.confirm_team_close(&addresses, a, person, None, window, cx) { return; }
+                    self.close_terminals(addresses, a.get("keep_children").and_then(Value::as_bool).unwrap_or(false), a.get("confirmed").and_then(Value::as_bool).unwrap_or(false), false, vec![], window, cx);
+                } else {
+                    self.model.remove_pane(&pane);
                 }
-                let addr = self.model.address_of(&pane);
-                self.model.remove_pane(&pane);
-                self.close_terminals(addr.into_iter().collect(), cx);
             }
             "pane.zoom" => {
                 if let Some(pane) = Self::owned(a, "pane").or_else(|| self.model.focused_pane()) {
@@ -3617,19 +3644,24 @@ impl AppWindow {
             "terminal.open" => {
                 let argv = Self::argv(a);
                 let r = match Self::arg(a, "place").unwrap_or("tab") {
-                    "right" => self.split(None, Axis::Row, argv, Self::owned(a, "folder"), window),
-                    "down" => self.split(None, Axis::Column, argv, Self::owned(a, "folder"), window),
+                    "right" => self.split(Self::owned(a, "pane"), Axis::Row, argv, Self::owned(a, "folder"), focus, window),
+                    "down" => self.split(Self::owned(a, "pane"), Axis::Column, argv, Self::owned(a, "folder"), focus, window),
                     _ => {
                         let name = Self::owned(a, "name")
                             .or_else(|| argv.as_ref().and_then(|v| v.first()).map(|p| p.rsplit('/').next().unwrap_or(p).to_owned()))
                             .unwrap_or_else(|| "shell".into());
-                        self.new_tab(None, &name, Self::owned(a, "folder"), argv, None, true, window)
+                        let target = Self::arg(a, "pane").and_then(|p| self.model.space_of(p));
+                        let space = target.map(|s| s.id.clone());
+                        let folder = Self::owned(a, "folder").or_else(|| Self::arg(a, "pane")
+                            .and_then(|p| self.model.address_of(p)).and_then(|a| self.cwds.get(&a).cloned()))
+                            .or_else(|| target.map(|s| s.folder.clone()));
+                        self.new_tab(space, &name, folder, follow_folder, argv, None, focus, window)
                     }
                 };
                 self.answer(r);
             }
             "terminal.keep" => {
-                let r = self.keep_terminal(Self::arg(a, "terminal").unwrap_or_default(), Self::arg(a, "place").unwrap_or("tab"), window, cx);
+                let r = self.keep_terminal(Self::arg(a, "terminal").unwrap_or_default(), Self::arg(a, "place").unwrap_or("tab"), Self::owned(a, "pane"), focus, window, cx);
                 self.answer(r);
             }
             "terminal.park" => {
@@ -3676,7 +3708,9 @@ impl AppWindow {
                 if !self.live.contains_key(t) {
                     return self.fail(format!("no running terminal {t:?}"));
                 }
-                self.kill_tree(t, cx);
+                let addresses = vec![t.to_owned()];
+                if self.confirm_team_close(&addresses, a, person, None, window, cx) { return; }
+                self.close_terminals(addresses, a.get("keep_children").and_then(Value::as_bool).unwrap_or(false), a.get("confirmed").and_then(Value::as_bool).unwrap_or(false), true, vec![], window, cx);
             }
             "terminal.peek" => {
                 let t = Self::arg(a, "terminal").unwrap_or_default();
@@ -4272,6 +4306,9 @@ impl AppWindow {
                 None
             }
         });
+        let drag_handle = spec.get("drag_handle").and_then(Value::as_str)
+            .filter(|_| kind == OverlayKind::Window && layout.is_some())
+            .map(|block| format!("ov{id}/{block}"));
         let (name, mut props) = if kind == OverlayKind::Toast {
             (self.toast_mod().to_owned(), spec.get("notification").cloned().unwrap_or(Value::Null))
         } else {
@@ -4340,6 +4377,7 @@ impl AppWindow {
             bare: spec.get("frame").and_then(Value::as_str) == Some("none"),
             place,
             key: key.clone(),
+            drag_handle,
             frame: spec.get("mod").and_then(Value::as_str).is_some_and(|m| m.starts_with("frame-")),
         });
         if let Some(k) = &key {
@@ -4466,7 +4504,7 @@ impl AppWindow {
     fn control(&mut self, cmd: Value, window: &mut Window, cx: &mut Context<Self>) -> Value {
         if let Some(name) = cmd.get("do").and_then(Value::as_str) {
             let args = cmd.get("args").cloned().unwrap_or(Value::Null);
-            return self.run_as(name, args, false, window, cx);
+            return self.run_as(name, args, false, cmd.get("caller").and_then(Value::as_str), window, cx);
         }
         if cmd.get("commands").is_some() {
             return crate::commands::listing();
@@ -5871,7 +5909,7 @@ fn needs_model_pane(name: &str, args: &Value) -> bool {
     match name {
         "pane.split" | "pane.close" | "pane.zoom" | "pane.swap" | "pane.rename" | "pane.resize" | "terminal.show" => AppWindow::arg(args, "pane").is_none(),
         "pane.go" => true,
-        "terminal.open" | "terminal.keep" => matches!(AppWindow::arg(args, "place"), Some("right" | "down")),
+        "terminal.open" | "terminal.keep" => AppWindow::arg(args, "pane").is_none() && matches!(AppWindow::arg(args, "place"), Some("right" | "down")),
         _ => false,
     }
 }
@@ -7000,7 +7038,7 @@ mod tests {
         if !running_alone("failed_relaunch") { return; }
         let (view, cx) = open_heavy(cx, 0);
         cx.update(|window, cx| view.update(cx, |this, cx| {
-            let reply = this.run_as("app.restart", serde_json::json!({}), false, window, cx);
+            let reply = this.run_as("app.restart", serde_json::json!({}), false, None, window, cx);
             assert!(reply["error"].as_str().unwrap().contains("cannot restart"));
             assert!(!this.draining);
             assert!(!super::QUITTING.load(std::sync::atomic::Ordering::SeqCst));
@@ -7227,7 +7265,7 @@ export default class Probe extends View {
         assert_eq!(crate::mods::shared("init.meter"), Some(json!(["root", true, true])));
         view.update_in(cx, |this, window, cx| {
             for name in ["layout.show", "layout.hide", "layout.toggle", "layout.resize"] {
-                this.dispatch(name, &json!({"id":"meter","px":150}), false, window, cx);
+                this.dispatch(name, &json!({"id":"meter","px":150}), false, true, window, cx);
                 assert!(this.reply.take().unwrap()["error"].as_str().unwrap().contains("layout option"));
             }
             assert!(this.resizable_divider(this.shown_chrome(), 0).is_none());
@@ -7260,7 +7298,7 @@ export default class Probe extends View {
             this.sync(window, cx);
             assert!(this.shown_chrome().find("meter").unwrap().hidden);
             for name in ["layout.show", "layout.hide", "layout.toggle"] {
-                this.dispatch(name, &json!({"id":"meter"}), false, window, cx);
+                this.dispatch(name, &json!({"id":"meter"}), false, true, window, cx);
                 assert_eq!(this.reply.take().unwrap()["error"], "\"meter\" needs the mod meter-probe");
             }
             assert_eq!(super::read_state("test").nodes["meter"].hidden, Some(false));
@@ -8250,12 +8288,12 @@ export default class TestSettings extends Settings {
         cx.update(|window, cx| window.draw(cx).clear(cx));
         cx.update(|window, cx| view.update(cx, |this, cx| {
             for (index, pane) in [(1, "p2"), (2, "p1")] {
-                let reply = this.run_as("agent.select", json!({ "index": index }), false, window, cx);
+                let reply = this.run_as("agent.select", json!({ "index": index }), false, None, window, cx);
                 assert!(reply.get("error").is_none(), "{reply}");
                 assert_eq!(this.model.focused_pane().as_deref(), Some(pane));
             }
             for index in [json!(0), json!(3), json!(-1), json!(1.5)] {
-                let reply = this.run_as("agent.select", json!({ "index": index }), false, window, cx);
+                let reply = this.run_as("agent.select", json!({ "index": index }), false, None, window, cx);
                 assert!(reply.get("error").is_some(), "{reply}");
                 assert_eq!(this.model.focused_pane().as_deref(), Some("p1"), "invalid index {index} leaves focus alone");
             }
@@ -8288,15 +8326,15 @@ export default class TestSettings extends Settings {
         let sizes = |this: &super::AppWindow| serde_json::to_value(&this.model.tab("tb1").unwrap().root).unwrap();
         view.update_in(cx, |this, window, cx| {
             let before = sizes(this);
-            let r = this.run_as("pane.resize", json!({ "pane": "p1", "direction": "sideways" }), false, window, cx);
+            let r = this.run_as("pane.resize", json!({ "pane": "p1", "direction": "sideways" }), false, None, window, cx);
             assert!(r.get("error").is_some(), "{r}");
-            assert!(this.run_as("pane.resize", json!({ "pane": "nope", "direction": "left" }), false, window, cx).get("error").is_some());
+            assert!(this.run_as("pane.resize", json!({ "pane": "nope", "direction": "left" }), false, None, window, cx).get("error").is_some());
             this.documents.get_mut("").unwrap().available = false;
-            let r = this.run_as("pane.resize", json!({ "pane": "p1", "direction": "right" }), false, window, cx);
+            let r = this.run_as("pane.resize", json!({ "pane": "p1", "direction": "right" }), false, None, window, cx);
             assert!(r.get("error").is_some(), "its machine's layout is unavailable: {r}");
             assert_eq!(sizes(this), before);
             this.documents.get_mut("").unwrap().available = true;
-            let r = this.run_as("pane.resize", json!({ "pane": "p1", "direction": "right" }), false, window, cx);
+            let r = this.run_as("pane.resize", json!({ "pane": "p1", "direction": "right" }), false, None, window, cx);
             assert!(r.get("error").is_none(), "{r}");
             assert_ne!(sizes(this), before, "the divider moved");
             this.model.tab_mut("tb1").unwrap().root.split("p1", super::Axis::Column, crate::model::pane("p3", "t3"), "col".into());
@@ -8307,7 +8345,7 @@ export default class TestSettings extends Settings {
         view.update_in(cx, |this, window, cx| {
             hide(this, true);
             let before = sizes(this);
-            let r = this.run_as("pane.resize", json!({ "pane": "p1", "direction": "down" }), false, window, cx);
+            let r = this.run_as("pane.resize", json!({ "pane": "p1", "direction": "down" }), false, None, window, cx);
             assert!(r.get("error").is_some(), "drawn before, but in a hidden branch now: {r}");
             assert_eq!(sizes(this), before);
             hide(this, false);
@@ -8315,7 +8353,7 @@ export default class TestSettings extends Settings {
             stack.kind = super::Kind::Stack { children: stack.children().to_vec(), active: Some("p3".into()), header: None };
             let before = sizes(this);
             for pane in ["p1", "col"] {
-                let r = this.run_as("pane.resize", json!({ "pane": pane, "direction": "right" }), false, window, cx);
+                let r = this.run_as("pane.resize", json!({ "pane": pane, "direction": "right" }), false, None, window, cx);
                 assert!(r.get("error").is_some(), "the inactive pane and its container cannot resize the visible row: {r}");
                 assert_eq!(sizes(this), before);
             }
@@ -8325,10 +8363,10 @@ export default class TestSettings extends Settings {
         cx.update(|window, cx| window.draw(cx).clear(cx));
         view.update_in(cx, |this, window, cx| {
             let before = sizes(this);
-            let r = this.run_as("pane.resize", json!({ "pane": "p1", "direction": "left" }), false, window, cx);
+            let r = this.run_as("pane.resize", json!({ "pane": "p1", "direction": "left" }), false, None, window, cx);
             assert!(r.get("error").is_some(), "drawn before, but not on screen now: {r}");
             assert_eq!(sizes(this), before);
-            let r = this.run_as("pane.resize", json!({ "direction": "left" }), false, window, cx);
+            let r = this.run_as("pane.resize", json!({ "direction": "left" }), false, None, window, cx);
             assert!(r.get("error").is_none(), "the focused pane, with nothing beside it: nothing to move, {r}");
         });
     }
@@ -8352,13 +8390,13 @@ export default class TestSettings extends Settings {
             this.documents.entry(String::new()).or_default().available = true;
             this.sync(window, cx);
             let title = |this: &super::AppWindow| this.model.tab("tb1").and_then(|c| c.root.find("p1")).and_then(|n| n.title.clone());
-            let r = this.run_as("pane.rename", json!({ "pane": "p1", "name": "  server  " }), false, window, cx);
+            let r = this.run_as("pane.rename", json!({ "pane": "p1", "name": "  server  " }), false, None, window, cx);
             assert!(r.get("error").is_none(), "{r}");
             assert_eq!(title(this).as_deref(), Some("server"), "trimmed");
-            assert!(this.run_as("pane.rename", json!({ "name": "" }), false, window, cx).get("error").is_none());
+            assert!(this.run_as("pane.rename", json!({ "name": "" }), false, None, window, cx).get("error").is_none());
             assert_eq!(title(this), None, "empty: unnamed again (default: the focused pane)");
-            assert!(this.run_as("pane.rename", json!({ "pane": "nope", "name": "x" }), false, window, cx).get("error").is_some());
-            assert!(this.run_as("pane.rename", json!({ "pane": "p1" }), false, window, cx).get("error").is_some(), "scripts get no prompt");
+            assert!(this.run_as("pane.rename", json!({ "pane": "nope", "name": "x" }), false, None, window, cx).get("error").is_some());
+            assert!(this.run_as("pane.rename", json!({ "pane": "p1" }), false, None, window, cx).get("error").is_some(), "scripts get no prompt");
             this.run("pane.rename", json!({}), window, cx);
             assert_eq!(this.overlays.iter().filter(|o| o.id == "rename").count(), 1, "a person is asked");
         }));
@@ -8414,7 +8452,7 @@ export default class TestSettings extends Settings {
         }));
         cx.update(|window, cx| view.update(cx, |this, cx| {
             this.model.add_space("s1", "one", "", crate::model::Tab::new("a", "a", "pa", "t1"));
-            assert!(this.model.split("pa", crate::layout::Axis::Row, "pb", "t2"));
+            assert!(this.model.split("pa", crate::layout::Axis::Row, "pb", "t2", true));
             this.model.select_tab("a");
             assert!(this.model.focus_pane("pa"));
             this.sync(window, cx);
@@ -8449,8 +8487,8 @@ export default class TestSettings extends Settings {
     }
 
     /// `tab.new {mod, focus: false}` adds the tab at the end of its space,
-    /// in the shown space or another, and keeps what is shown; without focus the
-    /// new tab is shown.
+    /// in the shown space or another, and keeps what is shown; the person's default
+    /// shows the new tab.
     #[gpui::test]
     fn tab_new_without_focus(cx: &mut gpui::TestAppContext) {
         use serde_json::json;
@@ -8466,7 +8504,7 @@ export default class TestSettings extends Settings {
         let new_tab = |args: serde_json::Value, cx: &mut gpui::VisualTestContext| cx.update(|window, cx| view.update(cx, |this, cx| {
             // No core here: count its layout as read, as a connected core's would be.
             this.documents.entry(String::new()).or_default().available = true;
-            this.run_as("tab.new", args, false, window, cx)
+            this.run_as("tab.new", args, true, None, window, cx)
         }));
         cx.update(|window, cx| view.update(cx, |this, cx| {
             this.model.add_space("s1", "one", "", crate::model::Tab::new("a", "a", "pa", "t1"));
@@ -8482,7 +8520,7 @@ export default class TestSettings extends Settings {
         let s1_tabs = cx.update(|_, cx| view.read_with(cx, |this, _| this.model.space("s1").unwrap().tabs.len()));
         assert_eq!(s1_tabs, 2);
         let refused = new_tab(json!({ "space": "s1", "mod": "board", "focus": "false" }), cx);
-        assert!(refused["error"].as_str().is_some_and(|e| e.contains("true or false")), "{refused}");
+        assert!(refused["error"].as_str().is_some_and(|e| e.contains("focus must be a boolean")), "{refused}");
         let there = new_tab(json!({ "space": "s2", "mod": "board", "focus": false }), cx);
         assert_eq!(there["space"], "s2", "{there}");
         assert_eq!(shown(cx), ("s1".into(), "a".into()));
@@ -8515,7 +8553,7 @@ export default class TestSettings extends Settings {
             this.model.add_space("s2", "two", "", crate::model::Tab::new("c", "c", "pc", "t3"));
             this.model.select_tab("a");
             this.sync(window, cx);
-            this.dispatch("terminal.search", &json!({}), true, window, cx);
+            this.dispatch("terminal.search", &json!({}), true, false, window, cx);
         }));
         cx.run_until_parked();
         cx.simulate_keystrokes("n e e d l e");
@@ -8526,7 +8564,7 @@ export default class TestSettings extends Settings {
             ("space.select", json!({"id": "s1"})),
         ] {
             cx.update(|window, cx| view.update(cx, |this, cx| {
-                this.dispatch(action, &args, true, window, cx);
+                this.dispatch(action, &args, true, false, window, cx);
             }));
             cx.run_until_parked();
             if args["id"] == "a" || args["id"] == "s1" {
@@ -8907,7 +8945,7 @@ export default class Probe extends View {
         for (slot, col) in [("pa", 1), ("float:float", 2), ("agent", 3)] {
             cx.update(|window, cx| view.update(cx, |this, cx| {
                 this.terms[slot].focus.focus(window, cx);
-                let result = this.run_as("terminal.select", json!({"at": {"row": 0, "col": col}}), false, window, cx);
+                let result = this.run_as("terminal.select", json!({"at": {"row": 0, "col": col}}), false, None, window, cx);
                 assert!(result.get("error").is_none(), "{result}");
                 assert_eq!(this.focused_terminal(window, cx).unwrap().address, this.terms[slot].address);
             }));
@@ -9092,6 +9130,10 @@ export default class Probe extends View {
     }
 
     include!("window/pane_size_tests.rs");
+    include!("window/movable_tests.rs");
+    include!("window/agent_creation_tests.rs");
+    include!("window/team_close_tests.rs");
+    include!("window/file_preview_tests.rs");
 
     /// What a `{"command":"tab.move","args":{"by":-1}}` key runs.
     #[test]
@@ -9114,16 +9156,16 @@ export default class Probe extends View {
             this.documents.entry(String::new()).or_default().available = true;
             this.sync(window, cx);
             for (by, expected) in [(1, ["t2", "t1", "t3"]), (1, ["t2", "t3", "t1"]), (1, ["t1", "t2", "t3"]), (-1, ["t2", "t3", "t1"])] {
-                let out = this.run_as("tab.move", json!({ "by": by }), false, window, cx);
+                let out = this.run_as("tab.move", json!({ "by": by }), false, None, window, cx);
                 assert!(out.get("error").is_none(), "{out}");
                 assert_eq!(order(this), expected, "by {by}");
                 assert_eq!(this.model.active_tab().unwrap().id, "t1");
             }
-            let out = this.run_as("tab.move", json!({ "index": 1 }), false, window, cx);
+            let out = this.run_as("tab.move", json!({ "index": 1 }), false, None, window, cx);
             assert!(out.get("error").is_none(), "{out}");
             assert_eq!(order(this), ["t1", "t2", "t3"]);
             for args in [json!({}), json!({ "index": 1, "by": 1 })] {
-                let out = this.run_as("tab.move", args.clone(), false, window, cx);
+                let out = this.run_as("tab.move", args.clone(), false, None, window, cx);
                 assert!(out.get("error").is_some(), "{args}: {out}");
                 assert_eq!(order(this), ["t1", "t2", "t3"]);
             }
@@ -9578,7 +9620,7 @@ export default class Fixture extends View {
         assert_eq!(store, json!({ "view": "fast slow", "fast": "fast", "slow": "slow" }));
 
         view.update_in(cx, |this, window, cx| {
-            let click = crate::links::Click { handlers: vec![("viewer".into(), json!("hang"))], native: None };
+            let click = crate::links::Click { handlers: vec![("viewer".into(), json!("hang"))], native: None, file_location: None };
             this.handle_link("mod", "t1", &click, window, cx);
         });
         cx.run_until_parked();
@@ -9858,7 +9900,7 @@ export default class Probe extends View { render() { return div().child("probe")
         use crate::layout::Axis;
         let mut m = super::Model::default();
         m.add_space("s1", "api", "/src", super::Tab::new("c1", "", "x1", "t1"));
-        m.split("x1", Axis::Row, "x2", "t2");
+        m.split("x1", Axis::Row, "x2", "t2", true);
         m.add_tab("s1", super::Tab::new("c2", "", "x3", "t3"));
         m.select_tab("c1");
         m.focus_pane("x1");
@@ -9924,6 +9966,7 @@ export default class Probe extends View { render() { return div().child("probe")
         for name in ["terminal.open", "terminal.keep"] {
             for place in ["right", "down"] {
                 assert!(super::needs_model_pane(name, &json!({"place": place})), "{name} {place}");
+                assert!(!super::needs_model_pane(name, &json!({"place": place, "pane": "explicit-pane"})), "{name} {place}");
             }
             assert!(!super::needs_model_pane(name, &json!({})), "{name}");
             assert!(!super::needs_model_pane(name, &json!({"place": "tab"})), "{name}");

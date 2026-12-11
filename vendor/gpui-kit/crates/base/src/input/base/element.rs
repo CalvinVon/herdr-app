@@ -4313,6 +4313,8 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
             state.update_scroll_offset_parts(cursor_scroll_offset.x, final_scroll_y_f64, cx);
             state.deferred_scroll_offset = None;
             state.deferred_scroll_y_f64 = None;
+            state.reveal_pending_search_match(window, cx);
+            M::reveal_pending_line(state, window, cx);
 
             // Layout consumers need changed geometry, not another notification
             // for every paint of an unchanged input.
@@ -4483,6 +4485,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
                 prepaint.last_layout.gutter_side,
             ),
         });
+        let revealed_line = self.state.read(cx).extras.revealed_line();
 
         let cursor_row_y = window.with_content_mask(text_mask, |window| {
             // Paint glyph backgrounds
@@ -4493,16 +4496,26 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
             //
             // Every row is painted where it is laid out: past the ghost lines
             // and the spacers above it.
-            for (line, (top, _)) in prepaint
+            for ((line, &buffer_line), (top, height)) in prepaint
                 .last_layout
                 .lines
                 .iter()
+                .zip(prepaint.last_layout.visible_buffer_lines.iter())
                 .zip(prepaint.last_layout.row_extents())
             {
                 let p = point(
                     origin.x + prepaint.last_layout.text_origin_x + scroll_offset,
                     origin.y + top,
                 );
+                if revealed_line == Some(buffer_line) {
+                    window.paint_quad(fill(
+                        Bounds::new(
+                            point(input_bounds.left(), origin.y + top),
+                            size(input_bounds.size.width, height),
+                        ),
+                        editor_style.selection.opacity(0.45),
+                    ));
+                }
 
                 line.paint_background(
                     p,
@@ -5238,6 +5251,121 @@ mod tests {
             self.asked.borrow_mut().push(rows.clone());
             rows.map(|row| crate::input::LineDecoration::new(row).with_background(gpui::red()))
                 .collect()
+        }
+    }
+
+    #[gpui::test]
+    fn reveal_line_handles_empty_duplicate_unicode_and_folded_rows(cx: &mut TestAppContext) {
+        use crate::input::InputExtras as _;
+
+        let text = format!("{}\n\nsame\nsame\n中😀é\r\n", "top\n".repeat(80));
+        let (editor, window) = decoration_editor(cx, &text, false);
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.update(|window, cx| {
+            let other_focus = cx.focus_handle();
+            other_focus.focus(window);
+            editor.update(cx, |state, cx| {
+                state.set_selected_range(0..3, cx);
+                state.search("same".into(), 1, cx);
+                state.apply_highlighter_fold_candidates(vec![FoldRange::new(0, 85)], cx);
+                state.display_map.set_folded(0, true);
+                state.reveal_line(85, 2, cx);
+                assert!(state.display_map.folded_ranges().is_empty());
+                assert_eq!(state.extras.line_reveal.as_ref().unwrap().offset,
+                    state.text.line_start_offset(84) + "中".len());
+                state.reveal_line(85, usize::MAX, cx);
+                assert_eq!(state.extras.line_reveal.as_ref().unwrap().offset,
+                    state.text.line_end_offset(84) - 1, "clamp before CRLF");
+            });
+            for _ in 0..4 { window.draw(cx).clear(cx); }
+            let state = editor.read(cx);
+            assert!(state.visible_row_range().unwrap().contains(&84));
+            assert_eq!(state.extras.revealed_line(), Some(84));
+            assert_eq!(state.selected_value().as_ref(), "top");
+            assert_eq!(state.search_session().query, "same");
+            assert_eq!(state.search_session().matcher.current_match_index(), 1);
+            assert_eq!(state.value().as_ref(), text.as_str());
+            assert!(other_focus.is_focused(window));
+
+            for (line, row) in [(82, 81), (83, 82), (84, 83), (usize::MAX, 85)] {
+                editor.update(cx, |state, cx| {
+                    state.reveal_line(line, usize::MAX, cx);
+                    assert_eq!(state.extras.line_reveal.as_ref().unwrap().offset,
+                        state.text.line_end_offset(row));
+                });
+                for _ in 0..4 { window.draw(cx).clear(cx); }
+                let state = editor.read(cx);
+                assert!(state.visible_row_range().unwrap().contains(&row));
+                assert_eq!(state.extras.revealed_line(), Some(row));
+            }
+
+            editor.update(cx, |state, cx| {
+                state.set_value("", window, cx);
+                state.reveal_line(usize::MAX, usize::MAX, cx);
+                assert_eq!(state.extras.line_reveal.as_ref().unwrap().offset, 0);
+            });
+            for _ in 0..4 { window.draw(cx).clear(cx); }
+            let state = editor.read(cx);
+            assert_eq!(state.extras.revealed_line(), Some(0));
+            assert!(state.last_layout.as_ref().unwrap().visible_buffer_lines.contains(&0));
+        });
+    }
+
+    #[gpui::test]
+    fn reveal_line_repeated_requests_refresh_cleanup(cx: &mut TestAppContext) {
+        use crate::input::InputExtras as _;
+        use std::time::Duration;
+
+        let (editor, _) = decoration_editor(cx, "same\nsame\n", false);
+        editor.update(cx, |state, cx| state.reveal_line(1, 1, cx));
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(800));
+        cx.run_until_parked();
+        editor.update(cx, |state, cx| state.reveal_line(2, 1, cx));
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(500));
+        cx.run_until_parked();
+        assert_eq!(editor.read_with(cx, |state, _| state.extras.revealed_line()), Some(1));
+        editor.update(cx, |state, cx| state.reveal_line(2, 1, cx));
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(1199));
+        cx.run_until_parked();
+        assert_eq!(editor.read_with(cx, |state, _| state.extras.revealed_line()), Some(1));
+        cx.executor().advance_clock(Duration::from_millis(1));
+        cx.run_until_parked();
+        assert_eq!(editor.read_with(cx, |state, _| state.extras.revealed_line()), None);
+    }
+
+    #[gpui::test]
+    fn reveal_line_scrolls_the_requested_unicode_column_with_and_without_wrapping(
+        cx: &mut TestAppContext,
+    ) {
+        for wrap in [false, true] {
+            let text = format!("{}{}\nlast", "same\n".repeat(40), "中😀é".repeat(60));
+            let (editor, window) = decoration_editor(cx, &text, wrap);
+            let mut visual = VisualTestContext::from_window(window.into(), cx);
+            visual.update(|window, cx| {
+                editor.update(cx, |state, cx| state.reveal_line(41, 170, cx));
+                for _ in 0..4 { window.draw(cx).clear(cx); }
+                let state = editor.read(cx);
+                let layout = state.last_layout.as_ref().unwrap();
+                assert!(state.visible_row_range().unwrap().contains(&40));
+                let offset = state.extras.line_reveal.as_ref().unwrap().offset;
+                assert_eq!(offset, state.text.line_start_offset(40)
+                    + state.text.slice_line(40).char_to_byte_idx(169));
+                let point = state.text.offset_to_point(offset);
+                let display = state.display_map.buffer_pos_to_display_pos(
+                    crate::input::BufferPoint::new(point.row, point.column),
+                );
+                let y = layout.line_height * display.row + state.scroll_handle.offset().y;
+                assert!(y >= px(0.) && y + layout.line_height <= state.input_bounds.size.height);
+                let index = layout.visible_buffer_lines.iter().position(|&row| row == 40).unwrap();
+                let position = layout.lines[index].position_for_index(
+                    offset - layout.visible_line_byte_offsets[index], layout, false,
+                ).unwrap();
+                let x = position.x + state.scroll_handle.offset().x;
+                assert!(x >= px(0.) && x <= state.input_bounds.size.width - layout.line_number_width);
+            });
         }
     }
 

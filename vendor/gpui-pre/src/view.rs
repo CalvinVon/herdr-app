@@ -8,7 +8,6 @@ use crate::{Empty, Window};
 use anyhow::Result;
 use collections::FxHashSet;
 use refineable::Refineable;
-use std::mem;
 use std::{
     any::{TypeId, type_name},
     fmt,
@@ -312,13 +311,36 @@ impl<V: View> ViewElement<V> {
     }
 }
 
-struct ViewElementState {
+pub(crate) struct ViewElementState {
     prepaint_range: Range<PrepaintStateIndex>,
     paint_range: Range<PaintIndex>,
     cache_key: ViewElementCacheKey,
     /// The entities the view accessed while it was last drawn, in any phase,
     /// restored when its prepaint is reused so the window stays subscribed.
     accessed_entities: FxHashSet<EntityId>,
+    last_prepaint: u64,
+    last_paint: u64,
+    refresh_descendants: bool,
+}
+
+impl ViewElementState {
+    pub(crate) fn rebase_prepaint(&mut self, old: &PrepaintStateIndex, new: &PrepaintStateIndex, generation: u64) {
+        if self.last_prepaint != generation.wrapping_sub(1) {
+            return;
+        }
+        self.prepaint_range.start.rebase(old, new);
+        self.prepaint_range.end.rebase(old, new);
+        self.last_prepaint = generation;
+    }
+
+    pub(crate) fn rebase_paint(&mut self, old: &PaintIndex, new: &PaintIndex, generation: u64) {
+        if self.last_paint != generation.wrapping_sub(1) {
+            return;
+        }
+        self.paint_range.start.rebase(old, new);
+        self.paint_range.end.rebase(old, new);
+        self.last_paint = generation;
+    }
 }
 
 struct ViewElementCacheKey {
@@ -528,7 +550,10 @@ fn prepaint_view(
     window.set_view_id(entity_id);
     window.with_rendered_view(entity_id, |window| {
         if let Some(mut element) = element.take() {
+            let refreshing = window.refreshing;
+            window.refreshing |= window.directly_dirty_views.contains(&entity_id);
             element.prepaint(window, cx);
+            window.refreshing = refreshing;
             return Some(element);
         }
 
@@ -539,27 +564,34 @@ fn prepaint_view(
                 let text_style = window.text_style();
                 let opacity = window.element_opacity();
 
-                // Opacity is compared by bits so that a NaN opacity still matches itself
-                // and the view keeps using its cache.
-                if let Some(mut element_state) = element_state
-                    && element_state.cache_key.bounds == bounds
-                    && element_state.cache_key.content_mask == content_mask
-                    && element_state.cache_key.text_style == text_style
-                    && element_state.cache_key.opacity.to_bits() == opacity.to_bits()
-                    && !window.dirty_views.contains(&entity_id)
-                    && !window.refreshing
-                {
+                // Replayed ancestors rebase nested ranges; older ranges must never be reused.
+                // Compare opacity by bits so that a NaN still matches itself.
+                let cache_valid = element_state.as_ref().is_some_and(|state| {
+                    state.last_prepaint == window.draw_generation.wrapping_sub(1)
+                        && state.last_paint == window.draw_generation.wrapping_sub(1)
+                        && state.cache_key.bounds == bounds
+                        && state.cache_key.content_mask == content_mask
+                        && state.cache_key.text_style == text_style
+                        && state.cache_key.opacity.to_bits() == opacity.to_bits()
+                }) && !window.refreshing;
+                if cache_valid && !window.dirty_views.contains(&entity_id) {
+                    let mut element_state = element_state.unwrap();
                     let prepaint_start = window.prepaint_index();
                     window.reuse_prepaint(element_state.prepaint_range.clone());
                     cx.entities
                         .extend_accessed(element_state.accessed_entities.iter().copied());
                     let prepaint_end = window.prepaint_index();
                     element_state.prepaint_range = prepaint_start..prepaint_end;
+                    element_state.last_prepaint = window.draw_generation;
 
                     return (None, element_state);
                 }
 
-                let refreshing = mem::replace(&mut window.refreshing, true);
+                // A descendant notification needs traversal, not sibling invalidation.
+                let refresh_descendants = !cache_valid
+                    || window.directly_dirty_views.contains(&entity_id);
+                let refreshing = window.refreshing;
+                window.refreshing |= refresh_descendants;
                 let prepaint_start = window.prepaint_index();
                 let (element, accessed_entities) = cx.detect_accessed_entities(|cx| {
                     let mut element = render(window, cx);
@@ -575,6 +607,9 @@ fn prepaint_view(
                     Some(element),
                     ViewElementState {
                         accessed_entities,
+                        last_prepaint: window.draw_generation,
+                        last_paint: window.draw_generation,
+                        refresh_descendants,
                         prepaint_range: prepaint_start..prepaint_end,
                         paint_range: PaintIndex::default()..PaintIndex::default(),
                         cache_key: ViewElementCacheKey {
@@ -629,7 +664,8 @@ fn paint_view(
                     // actually painted, and output replayed under a different opacity is
                     // redrawn on the next frame.
                     if let Some(element) = element {
-                        let refreshing = mem::replace(&mut window.refreshing, true);
+                        let refreshing = window.refreshing;
+                        window.refreshing |= element_state.refresh_descendants;
                         let ((), accessed_entities) =
                             cx.detect_accessed_entities(|cx| element.paint(window, cx));
                         element_state.accessed_entities.extend(accessed_entities);
@@ -644,12 +680,16 @@ fn paint_view(
 
                     let paint_end = window.paint_index();
                     element_state.paint_range = paint_start..paint_end;
+                    element_state.last_paint = window.draw_generation;
 
                     ((), element_state)
                 },
             )
         } else {
+            let refreshing = window.refreshing;
+            window.refreshing |= window.directly_dirty_views.contains(&entity_id);
             element.as_mut().unwrap().paint(window, cx);
+            window.refreshing = refreshing;
         }
     });
 }

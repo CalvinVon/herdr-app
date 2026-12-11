@@ -17,6 +17,7 @@ import {
   Checkbox,
   Switch,
   TextView,
+  TextViewState,
   Tabs,
   Tab,
   Progress,
@@ -311,6 +312,13 @@ export default class KitchenSink extends View {
     this.editor.set_value("const x = 1;\n");
     this.editor.value();
     this.editor.on("change", (_ev, cx) => cx.notify());
+    this.editor.search("x");
+    this.editor.reveal_line(1, 7);
+
+    this.markdownState = TextViewState.markdown("");
+    this.markdownState.on("search", (_result, cx) => cx.notify());
+    this.markdownState.set_text("**Native search** in retained Markdown");
+    this.markdownState.search("native");
 
     this.slider = SliderState.new({ min: 0, max: 100, step: 5, scale: "linear", value: 40 });
     this.slider.set_value(50);
@@ -532,6 +540,7 @@ export default class KitchenSink extends View {
     this.numberInput.release();
     this.textarea.release();
     this.editor.release();
+    this.markdownState.release();
     this.slider.release();
     this.otp.release();
     this.calendar.release();
@@ -851,7 +860,7 @@ export default class KitchenSink extends View {
           .child(div().frames(["-", "\\", "|", "/"], 100))
           .child(window.paint_path(fillPath, grad).size(24))
           .child(window.paint_path(strokePath, "#38bdf8").size(24))
-          .child(this.childEntity)
+          .child(this.childEntity.cached().w(160).h(28))
           .child(fps_monitor().anchor("top_right").frame_budget(16.6))
           .child(pairedScrollArea)
           .child(div().id("ks-ox").w(24).h(24).overflow_x_scroll().child("x"))
@@ -929,7 +938,8 @@ export default class KitchenSink extends View {
               .on_link_click((_url, cx) => cx.notify())
               .on_selection_change((_sel, cx) => cx.notify()),
           )
-          .child(TextView.html("ks-html", "<span>html</span>").scrollable(false)),
+          .child(TextView.html("ks-html", "<span>html</span>").scrollable(false))
+          .child(TextView.new(this.markdownState).w(160).h(40).scrollable(true)),
       )
       // Accordion, Collapsible, Popover, HoverCard, Select, Combobox, DatePicker
       .child(

@@ -54,6 +54,10 @@ use crate::{
     view::ScriptView,
 };
 
+#[cfg(feature = "render-test-support")]
+#[doc(hidden)]
+pub mod cache_test_support;
+
 const MAX_MODULE_BYTES: u64 = 8 * 1024 * 1024;
 
 /// A script value that defines a view type — a JS class.
@@ -1192,6 +1196,7 @@ pub(crate) mod exports {
         "EditorState",
         "Textarea",
         "TextView",
+        "TextViewState",
         "TextareaState",
         "SliderState",
         "Slider",
@@ -2415,7 +2420,7 @@ impl ShellRuntime {
 
     /// Evaluates a module and returns its default export, which must be a view
     /// class.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "render-test-support"))]
     pub(crate) fn load_source(self: &Rc<Self>, name: &str, source: &str) -> Result<ViewType> {
         self.load_source_with_lease(name, source, None, None)
     }
@@ -4172,6 +4177,37 @@ impl ShellRuntime {
 
         if let Err(error) = result {
             tracing::error!("error in slider handler: {error}");
+        }
+        scheduler::drain_runtime_jobs(self, window, cx);
+    }
+
+    pub(super) fn dispatch_search_event(
+        self: &Rc<Self>,
+        handler: &Persistent<Function<'static>>,
+        owner: &InputCallbackOwner,
+        result: &gpui_base::input::SearchResult,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if owner.application.as_ref().is_some_and(|application| !application.is_active()) {
+            return;
+        }
+        let view = owner.view.as_ref().and_then(WeakEntity::upgrade);
+        let (_guard, generation) = scope::enter_with_application(
+            self, window, cx, ScopePhase::Event, view, owner.policy.clone(), owner.application.clone(),
+        );
+        let dispatched = self.with_js(|ctx| {
+            let payload = Object::new(ctx.clone())?;
+            payload.set("query", result.query.as_str())?;
+            payload.set("count", result.count)?;
+            payload.set("index", result.index)?;
+            payload.set("pending", result.pending)?;
+            handler.clone().restore(ctx)?.call::<_, ()>((
+                payload, context_object(ctx, ContextBinding::Call(generation))?,
+            ))
+        });
+        if let Err(error) = dispatched {
+            tracing::error!("error in search handler: {error}");
         }
         scheduler::drain_runtime_jobs(self, window, cx);
     }
@@ -6556,6 +6592,7 @@ globalThis.__gpui = (() => {
   const entity = (handle) => ({
     __entity: true,
     __handle: handle,
+    cached: () => element(__child_view(handle, true)),
     set_props: (props) => __view_set_props(handle, props),
     release: () => __view_release(handle),
   });
@@ -7339,6 +7376,9 @@ globalThis.__gpui = (() => {
           replace: (text) => __editor_text_call(handle, "replace", [String(text)]),
           value: () => __editor_value(handle),
           set_value: (value) => __editor_set_value(handle, String(value)),
+          search: (query, index = 0) => JSON.parse(__editor_search(handle, String(query), index)),
+          reveal_line: (line, column = 1) => __editor_reveal_line(handle,
+            oneBased(line, "reveal_line line"), oneBased(column, "reveal_line column")),
           on: (event, handler) => __editor_on(handle, String(event), handler),
           set_tab_size: (tab_size, hard_tabs = false) =>
             __editor_set_tab_size(handle, Number(tab_size), Boolean(hard_tabs)),
@@ -7363,7 +7403,20 @@ globalThis.__gpui = (() => {
         ),
     },
     Textarea: { new: (state) => element(__textarea_element(state.__handle)) },
+    TextViewState: {
+      markdown: (text) => {
+        const handle = __text_view_state_new(String(text));
+        return {
+          __handle: handle,
+          set_text: (text) => __text_view_set_text(handle, String(text)),
+          search: (query, index = 0) => JSON.parse(__text_view_search(handle, String(query), index)),
+          on: (event, handler) => __text_view_on(handle, String(event), handler),
+          release: () => __text_view_release(handle),
+        };
+      },
+    },
     TextView: {
+      new: (state) => element(__text_view_element(state.__handle)),
       html: (id, text) => element(__text_view(String(id), String(text), "html")),
       markdown: (id, text) => element(__text_view(String(id), String(text), "markdown")),
     },
@@ -7616,6 +7669,7 @@ impl ShellRuntime {
                             id: id.into(),
                             text: text.into(),
                             format,
+                            state: None,
                             policy: crate::scope::policy(),
                         },
                     )))
@@ -7934,7 +7988,7 @@ impl ShellRuntime {
             let mount_view = runtime.clone();
             globals.set(
                 "__child_view",
-                Func::from(move |ctx: Ctx<'_>, token: u32| -> JsResult<SpecId> {
+                Func::from(move |ctx: Ctx<'_>, token: u32, cached: Opt<bool>| -> JsResult<SpecId> {
                     let runtime = upgrade(&mount_view, &ctx)?;
                     if runtime.pending_nested.borrow().iter().any(|operation| {
                         matches!(operation, PendingNestedOperation::Release { token: candidate, .. } if *candidate == token)
@@ -7967,7 +8021,7 @@ impl ShellRuntime {
                     runtime
                         .arena
                         .borrow_mut()
-                        .push_child_view(ChildViewSpec::new(handle, view))
+                        .push_child_view(ChildViewSpec::new(handle, view, cached.0.unwrap_or(false)))
                         .map_err(|error| Exception::throw_type(&ctx, &error.to_string()))
                 }),
             )?;
@@ -12192,5 +12246,35 @@ mod reserved_element_method_tests {
                 "the prelude no longer defines `{name}`"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod line_reveal_tests {
+    use super::*;
+
+    #[test]
+    fn reveal_line_rejects_invalid_coordinates_before_native_dispatch() {
+        let runtime = ShellRuntime::new_isolated().unwrap();
+        runtime.with_js(|ctx| {
+            ctx.eval::<(), _>(r#"
+                globalThis.__revealCalls = [];
+                globalThis.__editor_state_new = () => 1;
+                globalThis.__editor_reveal_line = (...args) => { __revealCalls.push(args); };
+                const editor = globalThis.__gpui.EditorState.new();
+                for (const value of [NaN, Infinity, -Infinity, 0, -1, 1.5, "2", null]) {
+                    for (const args of [[value, 1], [1, value]]) {
+                        let rejected = false;
+                        try { editor.reveal_line(...args); } catch (_) { rejected = true; }
+                        if (!rejected) throw new Error("accepted invalid coordinate: " + value);
+                    }
+                }
+                if (__revealCalls.length) throw new Error("invalid coordinates crossed bridge");
+                if (editor.reveal_line(2) !== undefined) throw new Error("reveal_line must return void");
+                editor.reveal_line(Number.MAX_VALUE, 3);
+                if (JSON.stringify(__revealCalls[0]) !== "[1,2,1]") throw new Error("wrong default column");
+                if (__revealCalls[1][1] !== Number.MAX_VALUE) throw new Error("large coordinate was truncated in JS");
+            "#)
+        }).unwrap();
     }
 }

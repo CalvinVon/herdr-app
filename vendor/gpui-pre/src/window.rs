@@ -1102,6 +1102,32 @@ pub(crate) struct PaintIndex {
     line_layout_index: LineLayoutIndex,
 }
 
+impl PrepaintStateIndex {
+    pub(crate) fn rebase(&mut self, old: &Self, new: &Self) {
+        self.hitboxes_index = new.hitboxes_index + (self.hitboxes_index - old.hitboxes_index);
+        self.tooltips_index = new.tooltips_index + (self.tooltips_index - old.tooltips_index);
+        self.deferred_draws_index = new.deferred_draws_index + (self.deferred_draws_index - old.deferred_draws_index);
+        self.dispatch_tree_index = new.dispatch_tree_index + (self.dispatch_tree_index - old.dispatch_tree_index);
+        self.accessed_element_states_index = new.accessed_element_states_index + (self.accessed_element_states_index - old.accessed_element_states_index);
+        self.line_layout_index.rebase(&old.line_layout_index, &new.line_layout_index);
+    }
+}
+
+impl PaintIndex {
+    pub(crate) fn rebase(&mut self, old: &Self, new: &Self) {
+        self.scene_index = new.scene_index + (self.scene_index - old.scene_index);
+        #[cfg(any(test, feature = "test-support"))]
+        { self.debug_bounds_index = new.debug_bounds_index + (self.debug_bounds_index - old.debug_bounds_index); }
+        self.mouse_listeners_index = new.mouse_listeners_index + (self.mouse_listeners_index - old.mouse_listeners_index);
+        self.mouse_observers_index = new.mouse_observers_index + (self.mouse_observers_index - old.mouse_observers_index);
+        self.input_handlers_index = new.input_handlers_index + (self.input_handlers_index - old.input_handlers_index);
+        self.cursor_styles_index = new.cursor_styles_index + (self.cursor_styles_index - old.cursor_styles_index);
+        self.accessed_element_states_index = new.accessed_element_states_index + (self.accessed_element_states_index - old.accessed_element_states_index);
+        self.tab_handle_index = new.tab_handle_index + (self.tab_handle_index - old.tab_handle_index);
+        self.line_layout_index.rebase(&old.line_layout_index, &new.line_layout_index);
+    }
+}
+
 impl Frame {
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn record_debug_bounds(&mut self, selector: String, bounds: Bounds<Pixels>) {
@@ -1287,6 +1313,8 @@ pub struct Window {
     pub(crate) tooltip_bounds: Option<TooltipBounds>,
     pub(crate) next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>>,
     pub(crate) dirty_views: FxHashSet<EntityId>,
+    pub(crate) directly_dirty_views: FxHashSet<EntityId>,
+    pub(crate) draw_generation: u64,
     focus_listeners: SingleSubscriberSet<AnyWindowFocusListener>,
     pub(crate) focus_lost_listeners: SingleSubscriberSet<AnyObserver>,
     focus_lost_path: SmallVec<[FocusId; 8]>,
@@ -2486,6 +2514,8 @@ impl Window {
             next_tooltip_id: TooltipId::default(),
             tooltip_bounds: None,
             dirty_views: FxHashSet::default(),
+            directly_dirty_views: FxHashSet::default(),
+            draw_generation: 0,
             focus_listeners: SingleSubscriberSet::new(),
             focus_lost_listeners: SingleSubscriberSet::new(),
             focus_lost_path: SmallVec::new(),
@@ -2585,6 +2615,7 @@ impl ContentMask<Pixels> {
 
 impl Window {
     fn mark_view_dirty(&mut self, view_id: EntityId) {
+        self.directly_dirty_views.insert(view_id);
         // Mark ancestor views as dirty. If already in the `dirty_views` set, then all its ancestors
         // should already be dirty.
         for view_id in self
@@ -3909,6 +3940,7 @@ impl Window {
             self.refresh();
         }
         self.invalidate_entities();
+        self.draw_generation = self.draw_generation.wrapping_add(1);
         cx.entities.clear_accessed();
         debug_assert!(self.rendered_entity_stack.is_empty());
         self.invalidator.set_dirty(false);
@@ -3946,6 +3978,7 @@ impl Window {
             }
         }
         self.dirty_views.clear();
+        self.directly_dirty_views.clear();
         self.next_frame.window_active = self.active.get();
 
         // Register requested input handler with the platform window.
@@ -4550,6 +4583,20 @@ impl Window {
     }
 
     pub(crate) fn reuse_prepaint(&mut self, range: Range<PrepaintStateIndex>) {
+        let new_start = self.prepaint_index();
+        for key in &self.rendered_frame.accessed_element_states
+            [range.start.accessed_element_states_index..range.end.accessed_element_states_index]
+        {
+            if key.1 == TypeId::of::<crate::view::ViewElementState>() {
+                let held = self.next_frame.element_states.get_mut(key)
+                    .or_else(|| self.rendered_frame.element_states.get_mut(key));
+                if let Some(state) = held.and_then(|held| held.inner.downcast_mut::<Option<crate::view::ViewElementState>>())
+                    .and_then(Option::as_mut)
+                {
+                    state.rebase_prepaint(&range.start, &new_start, self.draw_generation);
+                }
+            }
+        }
         self.next_frame.hitboxes.extend(
             self.rendered_frame.hitboxes[range.start.hitboxes_index..range.end.hitboxes_index]
                 .iter()
@@ -4617,6 +4664,20 @@ impl Window {
     }
 
     pub(crate) fn reuse_paint(&mut self, range: Range<PaintIndex>) {
+        let new_start = self.paint_index();
+        for key in &self.rendered_frame.accessed_element_states
+            [range.start.accessed_element_states_index..range.end.accessed_element_states_index]
+        {
+            if key.1 == TypeId::of::<crate::view::ViewElementState>() {
+                let held = self.next_frame.element_states.get_mut(key)
+                    .or_else(|| self.rendered_frame.element_states.get_mut(key));
+                if let Some(state) = held.and_then(|held| held.inner.downcast_mut::<Option<crate::view::ViewElementState>>())
+                    .and_then(Option::as_mut)
+                {
+                    state.rebase_paint(&range.start, &new_start, self.draw_generation);
+                }
+            }
+        }
         // Cached elements still exist in the frame even when their paint methods don't run.
         #[cfg(any(test, feature = "test-support"))]
         for (selector, bounds) in &self.rendered_frame.debug_bounds_records

@@ -638,7 +638,7 @@ export default class extends View {
     let seen = seen.borrow();
     assert_eq!(seen.len(), 2);
     assert!(seen[0].contains("space.close: unknown argument(s): space; valid arguments: id, confirmed"), "{}", seen[0]);
-    assert!(seen[1].contains("terminal.kill: unknown argument(s): id; valid arguments: terminal"), "{}", seen[1]);
+    assert!(seen[1].contains("terminal.kill: unknown argument(s): id; valid arguments: terminal, confirmed, keep_children"), "{}", seen[1]);
 }
 
 #[gpui::test]

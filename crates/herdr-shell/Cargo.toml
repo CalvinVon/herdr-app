@@ -13,7 +13,7 @@ path = "src/lib.rs"
 
 [features]
 # HERDR: retained, description-only checks for embedded applications.
-render-test-support = []
+render-test-support = ["gpui/test-support"]
 default = ["quickjs"]
 # The scripting engine. See `src/engine/mod.rs` for the surface an engine has
 # to provide; QuickJS is the only implementation today, and the feature exists
